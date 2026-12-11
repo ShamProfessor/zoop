@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+<title>ZOOP · 照片转场</title>
+<link rel="stylesheet" href="./assets/style.css?v=20261210-17" />
+</head>
+<body>
+<div class="app" id="app">
+
+  <header class="topbar" id="topbar">
+    <div class="brand" id="brand">Z<span class="hl">OO</span>P</div>
+  </header>
+
+  <section class="preview-area" id="previewArea">
+    <canvas class="preview-bg" id="previewBg" aria-hidden="true"></canvas>
+    <div class="stage" id="stage">
+      <canvas id="stageCanvas" class="stage-canvas"></canvas>
+      <div class="stage-tag" id="stageTag">ZOOP</div>
+      <div class="stage-loading" id="stageLoading">
+        <div class="spinner"></div>
+        <span>正在冲洗胶卷…</span>
+      </div>
+      <button class="stage-play" id="playBtn" type="button" aria-label="播放">
+        <span class="icon-play" id="playIcon"></span>
+      </button>
+    </div>
+  </section>
+
+  <div class="timeline" id="timeline">
+    <button class="tl-play" id="tlPlayBtn" type="button" aria-label="播放">
+      <span class="icon-play" id="tlPlayIcon"></span>
+    </button>
+    <div class="tl-main">
+      <div class="tl-track" id="tlTrack">
+        <div class="tl-fill" id="tlFill"></div>
+        <div class="tl-knob" id="tlKnob"></div>
+        <div class="tl-beats" id="tlBeats"></div>
+      </div>
+      <div class="tl-meta">
+        <span id="timeText"></span>
+        <span id="beatText"></span>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel" id="panel">
+
+    <div class="panel-page" data-panel="photos">
+      <div class="panel-scroll">
+        <div class="block-head">
+          <h2>照片素材</h2>
+          <span class="block-note" id="photoHint">4 张 · 建议 5–20 张</span>
+        </div>
+        <div class="strip" id="strip"></div>
+        <div class="strip-bar">
+          <label class="btn btn-add" for="fileInput" id="addLabel">＋ 添加照片</label>
+          <button class="btn btn-ghost" id="shuffleBtn" type="button">打乱顺序</button>
+        </div>
+        <div class="subrow">
+          <span class="subrow-label">比例</span>
+          <div class="chips" id="ratioChips">
+            <button class="chip" data-ratio="3:4" type="button">3:4</button>
+            <button class="chip" data-ratio="9:16" type="button">9:16</button>
+            <button class="chip" data-ratio="1:1" type="button">1:1</button>
+            <button class="chip" data-ratio="16:9" type="button">16:9</button>
+          </div>
+        </div>
+
+        <div class="block-head">
+          <h2>画面风格</h2>
+          <span class="block-note">整体色调</span>
+        </div>
+        <div class="chips" id="styleChips">
+          <button class="chip" data-style="clean" type="button">原图纯净</button>
+          <button class="chip" data-style="hk" type="button">港风胶片</button>
+          <button class="chip" data-style="polaroid" type="button">复古拍立得</button>
+          <button class="chip" data-style="cinema" type="button">极简电影感</button>
+          <button class="chip" data-style="y2k" type="button">Y2K 千禧</button>
+        </div>
+        <div class="sliders">
+          <div class="slider-row">
+            <label for="grainRange">胶片颗粒</label>
+            <input type="range" id="grainRange" min="0" max="100" step="1" value="35" />
+            <span class="slider-val" id="grainVal">35%</span>
+          </div>
+          <div class="slider-row">
+            <label for="vigRange">暗角</label>
+            <input type="range" id="vigRange" min="0" max="100" step="1" value="30" />
+            <span class="slider-val" id="vigVal">30%</span>
+          </div>
+        </div>
+        <input type="file" id="fileInput" accept="image/*" multiple hidden />
+        <input type="file" id="fileInputReplace" accept="image/*" hidden />
+      </div>
+    </div>
+
+    <div class="panel-page" data-panel="motion">
+      <div class="panel-scroll">
+        <div class="block-head">
+          <h2>运镜模式</h2>
+          <span class="block-note" id="intensityNote">逐格拉远 · 手动卡点</span>
+        </div>
+        <div class="seg" id="intensitySeg">
+          <button class="seg-item" data-intensity="smooth" type="button"><b>丝滑</b><i>连续运镜</i></button>
+          <button class="seg-item" data-intensity="flow" type="button"><b>网感</b><i>逐格拉远</i></button>
+          <button class="seg-item" data-intensity="wild" type="button"><b>抽帧</b><i>定格跳切</i></button>
+        </div>
+        <div class="sliders">
+          <div class="slider-row">
+            <label for="mfpsRange">运镜采样</label>
+            <input type="range" id="mfpsRange" min="0" max="6" step="1" value="0" />
+            <span class="slider-val" id="mfpsVal">5 FPS</span>
+          </div>
+          <div class="slider-row">
+            <label for="stacRange">顿挫强度</label>
+            <input type="range" id="stacRange" min="0" max="100" step="1" value="72" />
+            <span class="slider-val" id="stacVal">72%</span>
+          </div>
+          <div class="slider-row">
+            <label for="holdRange">定格时长</label>
+            <input type="range" id="holdRange" min="1" max="6" step="1" value="1" />
+            <span class="slider-val" id="holdVal">1 帧</span>
+          </div>
+          <div class="slider-row">
+            <label for="punchRange">突进幅度</label>
+            <input type="range" id="punchRange" min="0" max="100" step="1" value="60" />
+            <span class="slider-val" id="punchVal">60%</span>
+          </div>
+          <div class="slider-row">
+            <label for="cutRange">硬切比例</label>
+            <input type="range" id="cutRange" min="0" max="60" step="1" value="0" />
+            <span class="slider-val" id="cutVal">0%</span>
+          </div>
+        </div>
+        <div class="subrow">
+          <span class="subrow-label">开场</span>
+          <div class="chips" id="introChips">
+            <button class="chip" data-intro="none" type="button">直接进入</button>
+            <button class="chip" data-intro="zoom" type="button">快速拉远</button>
+            <button class="chip" data-intro="flash" type="button">闪光灯</button>
+          </div>
+        </div>
+        <div class="subrow">
+          <span class="subrow-label">结尾</span>
+          <div class="chips" id="outroChips">
+            <button class="chip" data-outro="hold" type="button">定格</button>
+            <button class="chip" data-outro="fade" type="button">渐隐黑场</button>
+            <button class="chip" data-outro="flash" type="button">闪白</button>
+            <button class="chip" data-outro="loop" type="button">无缝循环</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel-page" data-panel="compose">
+      <div class="panel-scroll">
+        <div class="block-head">
+          <h2>缩放落点</h2>
+          <span class="block-note">照片缩小后停在哪里</span>
+        </div>
+        <div class="chips chips-wrap" id="anchorChips">
+          <button class="chip" data-anchor="random" type="button">随机</button>
+          <button class="chip" data-anchor="diag" type="button">对角交替</button>
+          <button class="chip" data-anchor="surround" type="button">环绕</button>
+          <button class="chip" data-anchor="center" type="button">居中</button>
+          <button class="chip" data-anchor="tl" type="button">左上</button>
+          <button class="chip" data-anchor="tr" type="button">右上</button>
+          <button class="chip" data-anchor="bl" type="button">左下</button>
+          <button class="chip" data-anchor="br" type="button">右下</button>
+        </div>
+        <div class="sliders">
+          <div class="slider-row">
+            <label for="nestRange">卡片大小</label>
+            <input type="range" id="nestRange" min="8" max="46" step="1" value="15" />
+            <span class="slider-val" id="nestVal">15%</span>
+          </div>
+          <div class="slider-row">
+            <label for="rotRange">旋转幅度</label>
+            <input type="range" id="rotRange" min="0" max="60" step="1" value="26" />
+            <span class="slider-val" id="rotVal">2.6°</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel-page" data-panel="music">
+      <div class="panel-scroll">
+        <div class="block-head">
+          <h2>音乐</h2>
+          <span class="block-note" id="musicNote"></span>
+        </div>
+        <div class="music-row">
+          <button class="btn btn-ghost music-btn" id="bgmBtn" type="button">Track 01</button>
+          <button class="btn btn-ghost music-btn" id="bgmBtn2" type="button">Track 02</button>
+          <label class="btn btn-ghost music-btn" for="musicInput">上传音乐</label>
+        </div>
+        <input type="file" id="musicInput" accept="audio/*" hidden />
+        <div class="subrow">
+          <span class="subrow-label">时长</span>
+          <div class="chips" id="durationChips">
+            <button class="chip" data-duration="auto" type="button">智能</button>
+            <button class="chip" data-duration="music" type="button">跟随音乐</button>
+            <button class="chip" data-duration="10" type="button">10s</button>
+            <button class="chip" data-duration="15" type="button">15s</button>
+            <button class="chip" data-duration="30" type="button">30s</button>
+          </div>
+        </div>
+        <p class="tip" id="durationHint" aria-live="polite"></p>
+      </div>
+    </div>
+
+    <div class="panel-page" data-panel="text">
+      <div class="panel-scroll">
+        <div class="block-head">
+          <h2>照片文字</h2>
+          <span class="block-note"><span id="textNote">选中照片后编辑</span><button class="mini-btn" id="textClearBtn" type="button">清除</button></span>
+        </div>
+        <div class="text-photos" id="textPhotoPick"></div>
+        <textarea class="text-area" id="textInput" rows="2" maxlength="40" placeholder="输入文字，留空不显示；在画面上拖动可改位置"></textarea>
+        <div class="subrow">
+          <span class="subrow-label">字体</span>
+          <div class="chips" id="textFontChips">
+            <button class="chip" data-font="sans" type="button">黑体</button>
+            <button class="chip" data-font="serif" type="button">衬线</button>
+            <button class="chip" data-font="hand" type="button">手写</button>
+            <button class="chip" data-font="bold" type="button">英文粗体</button>
+          </div>
+        </div>
+        <div class="subrow">
+          <span class="subrow-label">颜色</span>
+          <div class="chips" id="textColorChips">
+            <button class="chip" data-color="white" type="button"><span class="swatch" style="background:#ffffff"></span>白</button>
+            <button class="chip" data-color="black" type="button"><span class="swatch" style="background:#14100d"></span>黑</button>
+            <button class="chip" data-color="cream" type="button"><span class="swatch" style="background:#f6f0e4"></span>奶油</button>
+            <button class="chip" data-color="acid" type="button"><span class="swatch" style="background:#e3ff4b"></span>荧光</button>
+            <button class="chip" data-color="red" type="button"><span class="swatch" style="background:#ff4d4f"></span>红</button>
+          </div>
+        </div>
+        <div class="slider-row">
+          <label for="textSizeRange">字号</label>
+          <input type="range" id="textSizeRange" min="5" max="30" step="1" value="9" />
+          <span class="slider-val" id="textSizeVal">9%</span>
+        </div>
+      </div>
+    </div>
+
+  </div>
+
+  <nav class="tabbar" id="tabbar">
+    <button class="tab-item is-on" data-tab="photos" type="button"><span class="tab-ico">📷</span><span class="tab-txt">照片</span></button>
+    <button class="tab-item" data-tab="motion" type="button"><span class="tab-ico">🎬</span><span class="tab-txt">运镜</span></button>
+    <button class="tab-item" data-tab="compose" type="button"><span class="tab-ico">📐</span><span class="tab-txt">构图</span></button>
+    <button class="tab-item" data-tab="music" type="button"><span class="tab-ico">🎵</span><span class="tab-txt">音乐</span></button>
+    <button class="tab-item" data-tab="text" type="button"><span class="tab-ico">✏️</span><span class="tab-txt">文字</span></button>
+    <button class="tab-export" id="exportBtn" type="button">导出</button>
+  </nav>
+
+</div>
+
+<div class="sheet-mask" id="sheetMask" hidden></div>
+
+<div class="sheet" id="photoSheet" hidden>
+  <div class="sheet-head">
+    <b id="sheetTitle">照片</b>
+    <button class="sheet-close" data-close="1" type="button">完成</button>
+  </div>
+  <div class="sheet-grid">
+    <button class="sheet-btn" data-act="lock" type="button">🔒 锁定位置</button>
+    <button class="sheet-btn" data-act="forward" type="button">→ 后移一位</button>
+    <button class="sheet-btn" data-act="replace" type="button">🖼 替换这张</button>
+    <button class="sheet-btn danger" data-act="remove" type="button">🗑 删除</button>
+  </div>
+</div>
+
+<div class="sheet sheet-export" id="exportSheet" hidden>
+  <div class="sheet-head">
+    <b>导出视频</b>
+    <button class="sheet-close" data-close="1" type="button">关闭</button>
+  </div>
+  <div class="exp-body">
+    <div class="exp-row">
+      <span class="exp-label">清晰度</span>
+      <div class="chips" id="resChips">
+        <button class="chip" data-res="720" type="button">720P</button>
+        <button class="chip" data-res="1080" type="button">1080P</button>
+      </div>
+    </div>
+    <div class="exp-info" id="expInfo">—</div>
+    <div class="exp-progress" id="expProgress" hidden>
+      <div class="exp-bar"><div class="exp-fill" id="expFill"></div></div>
+      <span id="expStatus">准备中…</span>
+      <button class="btn btn-ghost" id="expCancelBtn" type="button">取消导出</button>
+    </div>
+    <button class="btn-export full" id="expStartBtn" type="button">开始导出</button>
+    <div class="exp-result" id="expResult" hidden>
+      <img class="exp-video" id="expVideo" alt="成片预览" />
+      <div class="exp-meta" id="expMeta"></div>
+      <div class="exp-actions">
+        <button class="btn btn-save" id="saveAlbumBtn" type="button">保存到相册</button>
+        <button class="btn btn-note" id="shareNoteBtn" type="button">发成笔记</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" hidden></div>
+
+<script src="./assets/js/preset-beats.js"></script>
+<script src="./assets/js/rng.js"></script>
+<script src="./assets/js/util.js"></script>
+<script src="./assets/js/audio.js?v=20261210-17"></script>
+<script src="./assets/js/photos.js?v=20261210-7"></script>
+<script src="./assets/js/style-presets.js"></script>
+<script src="./assets/js/scene.js?v=20261210-17"></script>
+<script src="./assets/js/renderer.js?v=20261210-17"></script>
+<script src="./assets/js/player.js?v=20261210-7"></script>
+<script src="./assets/js/exporter.js?v=20261210-14"></script>
+<script src="./assets/js/app.js?v=20261210-17"></script>
+</body>
+</html>
