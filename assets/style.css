@@ -59,6 +59,16 @@ body {
   min-height: calc(var(--safe-top) + 48px);
 }
 
+.topbar { justify-content: flex-start; padding-right: var(--capsule-w, 96px); }
+.tool-action {
+  background: transparent;
+  border: 0;
+  padding: 7px 4px;
+  margin-left: 4px;
+  color: var(--ink);
+  font-size: 12px;
+  white-space: nowrap;
+}
 .brand {
   font-size: 22px;
   line-height: 1;
@@ -388,8 +398,7 @@ body {
   border: 2px solid var(--paper);
   box-shadow: 0 3px 8px rgba(20, 16, 13, 0.18);
   transition: transform 0.16s ease, box-shadow 0.16s ease;
-  /* 交给脚本自己判定单击/长按/拖拽，避免浏览器把 pointermove 抢去做横滑 */
-  touch-action: pan-y;
+  touch-action: auto;
   -webkit-user-select: none;
   user-select: none;
   -webkit-touch-callout: none;
@@ -553,6 +562,7 @@ body {
 
 /* ---------- sliders ---------- */
 .sliders { margin-top: 10px; margin-bottom: 6px; }
+.slider-row[hidden] { display: none; }
 .slider-row {
   display: -webkit-box;
   display: flex;
@@ -808,12 +818,6 @@ body {
 .exp-fill { height: 100%; width: 0; background: var(--purple); }
 .exp-progress span { font-size: 11px; color: var(--ink-soft); }
 .exp-result { margin-top: 12px; }
-.exp-video {
-  width: 100%;
-  border-radius: 12px;
-  background: #000;
-  display: block;
-}
 .exp-actions {
   display: -webkit-box;
   display: flex;
@@ -890,4 +894,77 @@ body {
   padding: 4px 9px;
   margin-left: 8px;
   line-height: 1.1;
+}
+
+#motionDetails summary {
+  padding: 10px 0;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#templateChips { margin-bottom: 12px; }
+#templateChips .chip { flex: 1; padding: 9px 4px; }
+#motionDetails[hidden], .subrow[hidden], .tab-item[hidden],
+.sheet-export.done .exp-row, .sheet-export.done .exp-info, .sheet-export.done #expStartBtn { display: none; }
+#restyleBtn { width: 100%; margin-top: 12px; padding: 11px; }
+.sheet-export.done .exp-actions { margin-top: 16px; }
+.sheet-export.done .exp-meta { font-size: 13px; }
+
+.music-row { flex-wrap: wrap; gap: 8px; }
+.music-row .music-btn { flex: 1 1 42%; margin: 0; }
+/* 快闪设置共用标签列，按钮只在相邻处留间距。 */
+#bounceOptions .subrow,
+#flashOptions .subrow,
+#flashOptions .slider-row {
+  align-items: center;
+  margin: 0 0 10px;
+  min-height: 36px;
+}
+#bounceOptions .subrow-label,
+#flashOptions .subrow-label,
+#flashOptions .slider-row label {
+  width: 5em;
+  min-width: max-content;
+  font-size: 12px;
+  white-space: nowrap;
+  padding: 0 10px 0 0;
+  line-height: 1.4;
+}
+#flashOptions .slider-row input { min-width: 0; margin-left: 0; }
+#bounceOptions .chips,
+#flashOptions .chips {
+  min-width: 0;
+  padding: 2px 3px 4px 0;
+}
+#bounceOptions .chip,
+#flashOptions .chip {
+  margin: 0;
+  white-space: nowrap;
+  padding: 9px 12px;
+}
+#bounceOptions .chip + .chip,
+#flashOptions .chip + .chip { margin-left: 10px; }
+@media (max-width: 374px) {
+  #bounceOptions .chip, #flashOptions .chip { padding: 9px 7px; }
+  #bounceOptions .chip + .chip, #flashOptions .chip + .chip { margin-left: 8px; }
+}
+
+.gesture-hint, #photoHint { font-size: 12px; color: #746d66; font-weight: 400; margin: 0 0 4px 6px; }
+.strip { overscroll-behavior-x: contain; }
+.pc-card > * { pointer-events: none; }
+#bounceOptions .subrow-label { width: 3em; }
+#clearSheet p { font-size: 13px; margin: 0 0 18px; }
+.empty-add, .stage.empty .stage-tag, .stage.empty .stage-play { display: none; }
+.stage.empty .empty-add { display: grid; place-items: center; position: absolute; inset: 0; background: #302c29; color: var(--paper); font-size: 14px; }
+#clearPhotos:disabled, #shuffleBtn:disabled { opacity: .4; }
+
+.tempo-row { align-items: center; }
+.tempo-row .subrow-label { padding-top: 0; white-space: nowrap; }
+#tempoChips { min-width: 0; padding: 2px 4px 5px 0; }
+#tempoChips .chip { flex: 1 1 0; padding: 9px 2px; margin: 0; white-space: nowrap; }
+#tempoChips .chip + .chip { margin-left: 8px; }
+@media (max-width: 355px) {
+  #tempoChips .chip { font-size: 11px; }
+  #tempoChips .chip + .chip { margin-left: 6px; }
 }

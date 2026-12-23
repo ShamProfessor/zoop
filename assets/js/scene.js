@@ -2,23 +2,31 @@
 (function () {
   var PLL = (window.PLL = window.PLL || {});
 
-  /* 三种运镜模式：区别在「运动采样率」和「顿挫脚本」，不只是时长 */
+  /* 各运镜模式的采样率与顿挫参数 */
   var INTENSITY = {
     smooth: {
-      interval: 0.94, rotK: 1.0, name: "丝滑",
-      motionFps: 30, staccato: 0, holdFrames: 0, punch: 0.16, cuts: 0, slide: 0.06
+      tempo: {slow: 2.6, normal: 1.8, fast: 1.2, rapid: 0.9}, rotK: 0, name: "丝滑",
+      motionFps: 30, staccato: 0, holdFrames: 0, punch: 0.16, cuts: 0, slide: 0
     },
     flow: {
-      interval: 2.2, rotK: 0.38, name: "网感",
-      motionFps: 5, staccato: 0.72, holdFrames: 1, punch: 0.6, cuts: 0, slide: 0
+      tempo: {slow: 2.2, normal: 1.5, fast: 1, rapid: 0.7}, rotK: 0.38, name: "网感",
+      motionFps: 10, staccato: 0.72, holdFrames: 1, punch: 0.6, cuts: 0, slide: 0
+    },
+    shake: {
+      tempo: {slow: 2.6, normal: 2, fast: 1.5, rapid: 1}, rotK: 0.38, name: "抖动",
+      motionFps: 10, staccato: 0.72, holdFrames: 1, punch: 0.6, cuts: 0, slide: 0
     },
     wild: {
-      interval: 1.6, rotK: 1.35, name: "抽帧",
+      tempo: {slow: 1.8, normal: 1.4, fast: 1, rapid: 0.7}, rotK: 1.35, name: "抽帧",
       motionFps: 6, staccato: 0.86, holdFrames: 3, punch: 0.82, cuts: 0, slide: 0.4
     }
   };
 
   var MOTION_FPS_CHOICES = [5, 6, 8, 10, 15, 20, 30];
+
+  // 横版参考中卡片宽度的逐格变化，前段加速，落位前逐渐收小。
+  var SHAKE_WIDTHS = [720, 706, 688, 669, 646, 622, 596, 567, 537, 507, 476, 446, 417,
+    389, 363, 339, 317, 296, 279, 264, 250, 239, 229, 220, 214, 208, 203];
 
   function anchorPoint(mode, w, h) {
     var mx = w * 0.255;
@@ -52,7 +60,7 @@
   /* 智能时长：确保每张照片至少有一幕，时长按运镜模式与节拍自然对齐 */
   function transitionCount(dur, interval, flow, wild) {
     var tail = flow ? interval * 0.9 : wild ? interval * 0.8 : 0.25;
-    var t = flow ? 0 : interval;
+    var t = flow || wild ? 0 : interval;
     var c = 0;
     while (t < dur - tail) {
       c++;
@@ -163,19 +171,18 @@
     var photos = opts.photos;
     var n = photos.length;
     var beat = opts.beat || { beats: [], ioi: 0.42, bpm: 143, duration: 13.4 };
+    if (opts.template === "carousel" || opts.template === "bounce") return PLL.flashPlan(opts, beat);
     var mode = INTENSITY[opts.intensity] || INTENSITY.flow;
 
-    var flow = mode === INTENSITY.flow;
+    var shake = mode === INTENSITY.shake;
+    var shakeStrength = PLL.util.clamp(opts.shakeStrength === undefined ? 0.4 : opts.shakeStrength, 0, 1);
+    var flow = mode === INTENSITY.flow || shake || mode === INTENSITY.smooth;
     var wild = mode === INTENSITY.wild;
     var motionFps = normFps(opts.motionFps || mode.motionFps);
     if (motionFps <= 0) motionFps = 30;
 
     var musicDur = beat.duration || 13.4;
-    var ioi = beat.ioi || 0.42;
-    var k = Math.max(2, Math.round(mode.interval / ioi));
-    var interval = k * ioi;
-    // 参考片每 5 个视频帧换一次画面。将段落边界落在同一采样网格上。
-    if (flow || wild) interval = Math.round(interval * motionFps) / motionFps;
+    var interval = mode.tempo[opts.tempo] || mode.tempo.fast;
 
     var dur;
     if (opts.durationMode === "auto") {
@@ -188,14 +195,33 @@
     dur = Math.max(0.01, dur);
 
     var rnd = PLL.rng.create(opts.seed || 1);
-    var trans = [];
-    var t = flow ? 0 : interval;
-    while (t < dur - (flow ? interval * 0.9 : wild ? interval * 0.8 : 0.25)) {
-      trans.push(flow || wild ? Math.round(t * motionFps) / motionFps : t);
-      t += interval;
-    }
-    if (!trans.length) {
-      trans.push(Math.min(dur * 0.5, 1.2));
+    // 每幕都从绝对时间推算，避免把上一幕的拍点偏差带到下一幕。
+    var trans = [0];
+    var rounds = Math.max(1, Math.round(dur / interval));
+    var period = dur / rounds;
+    var windowSec = Math.min(0.18, period * 0.20);
+    var marks = beat.beats || [];
+    for (var round = 1; round < rounds; round++) {
+      var nominal = round * period;
+      var playback = opts.reverse ? dur - nominal : nominal;
+      var best = playback, score = Infinity;
+      var cycle = Math.floor(playback / musicDur);
+      for (var loop = Math.max(0, cycle - 1); loop <= cycle + 1; loop++) {
+        var local = playback - loop * musicDur;
+        if (local < -windowSec || local > musicDur + windowSec) continue;
+        for (var m = 0; m < marks.length; m++) {
+          var delta = Math.abs(marks[m].t - local);
+          if (delta > windowSec || marks[m].t >= musicDur) continue;
+          var cost = delta - windowSec * 0.7 * (marks[m].s || 0);
+          if (cost < score) {
+            score = cost;
+            best = loop * musicDur + marks[m].t;
+          }
+        }
+      }
+      var target = opts.reverse ? dur - best : best;
+      var grid = Math.round(target * motionFps) / motionFps;
+      trans.push(grid);
     }
 
     var sceneCount = trans.length + 1;
@@ -232,15 +258,13 @@
         /* 随机落点池：四个角 + 居中 + 左右中 + 下中。
            之前 flow 模式把池子砍成只剩四个角，导致「随机」实际就是顺时针转圈，
            这里统一放开，三种运镜都能落到居中/侧边/下中等非角落位置。 */
-        var pool = ["tl", "tr", "bl", "br", "center", "mid-l", "mid-r", "low-c", "tl", "br"];
-        var pick = pool[Math.floor(rnd() * pool.length)];
-        var tries = 0;
-        /* 避免连续两幕落在同一位置（最多重试 6 次） */
-        while (lastAnchor === pick && tries < 6) {
-          pick = pool[Math.floor(rnd() * pool.length)];
-          tries++;
-        }
-        am = pick;
+        var pool = shake ? ["tl", "tr", "bl", "br"] : ["tl", "tr", "bl", "br", "center", "mid-l", "mid-r", "low-c", "tl", "br"];
+        // 第 0 幕是底图，缩小从第 1 幕起，反向放大从最后一幕起。
+        var entry = i === 1 || i >= sceneCount - 1;
+        var choices = pool.filter(function (name) {
+          return name !== lastAnchor && (!entry || (name !== "center" && name !== opts.previousEntry));
+        });
+        am = choices[Math.floor(rnd() * choices.length)];
       }
       lastAnchor = am;
 
@@ -259,7 +283,7 @@
              - center：不动
            用「是否为整 50」判断不够，因为 low-c 的 x 是 50-12*0.12=48.8，
            mid-l 的 y 也不是 50，所以这里显式按 am 分流。 */
-        var inset = 100 * (scale / 2 + 0.035);
+        var inset = 100 * (scale / 2 + (shake ? 0.097 : 0.035));
         var isCorner = am === "tl" || am === "tr" || am === "bl" || am === "br";
         var isMidSide = am === "mid-l" || am === "mid-r";
         var isLowC = am === "low-c";
@@ -280,7 +304,7 @@
       var dirY = 0;
       if (i > 0) {
         var rr = rnd();
-        if (flow && i === 1) {
+        if ((flow || wild) && i === 1) {
           path = "card";
         } else if (rr < cutRatio) {
           path = "cut";
@@ -300,6 +324,7 @@
         photoIndex: i % n,
         icon: -1,
         anchor: a,
+        anchorName: am,
         nestScale: scale,
         rot: (rnd() * 2 - 1) * baseRot * mode.rotK,
         path: path,
@@ -320,22 +345,19 @@
     var baseDur = flow ? Math.min(interval, dur - trans[trans.length - 1] - 0.05) : Math.min(interval * 0.94, 0.95);
     if (wild) baseDur = interval * 0.72;
     baseDur = Math.max(0.34, baseDur);
+    if (shake || mode === INTENSITY.smooth) baseDur = interval;
     var stepCount = Math.max(3, Math.round(baseDur * motionFps));
     var transDur = stepCount / motionFps;
 
-    /* 无缝循环：结尾追加一幕，从当前最后一张自然回到第一张 */
-    if (opts.outro === "loop" && scenes.length) {
-      var lastPhotoIdx = (scenes.length - 1) % n;
-      if (lastPhotoIdx !== 0) {
-        var loopT = dur - transDur;
-        if (trans.length && loopT <= trans[trans.length - 1]) loopT = trans[trans.length - 1] + 0.05;
-        loopT = Math.min(loopT, Math.max(0.02, dur - 0.02));
-        if (loopT > 0) {
-          trans.push(Math.round(loopT * motionFps) / motionFps);
-          var loopScene = makeScene(scenes.length);
-          loopScene.photoIndex = 0;
-          scenes.push(loopScene);
-        }
+    // 循环时给回到第一张的动作留出独立时间，避免挤进最后一帧。
+    if (opts.outro === "loop" && scenes[scenes.length - 1].photoIndex !== 0) {
+      var last = trans[trans.length - 1];
+      var split = Math.round((last + dur) * motionFps / 2) / motionFps;
+      if (split > last && split < dur) {
+        trans.push(split);
+        var loopScene = makeScene(scenes.length);
+        loopScene.photoIndex = 0;
+        scenes.push(loopScene);
       }
     }
 
@@ -343,6 +365,8 @@
     for (var s = 1; s < scenes.length; s++) {
       var sc = scenes[s];
       var start = trans[s - 1];
+      var end = s < trans.length ? trans[s] : dur;
+      var spanFrames = Math.max(1, Math.round((end - start) * motionFps));
       var strong = 0;
       for (var bb = 0; bb < beats.length; bb++) {
         if (Math.abs(beats[bb].t - start) < 0.06) strong = Math.max(strong, beats[bb].s || 0);
@@ -353,31 +377,51 @@
         sc.steps = null;
         continue;
       }
+      if (mode === INTENSITY.flow) {
+        // 起始采样本身占一帧，额外定格仅加在播放起点，不抽掉运动中的帧。
+        // 短转场尽量保留至少两个运动步长。
+        var extraHold = Math.min(Math.max(0, (opts.holdFrames || 1) - 1), Math.max(0, spanFrames - 2));
+        var travel = spanFrames - extraHold;
+        sc.steps = [0];
+        for (var frame = 1; frame <= spanFrames; frame++) {
+          var elapsed = opts.reverse ? Math.min(frame, travel) : Math.max(0, frame - extraHold);
+          var u = elapsed / travel;
+          var eased = u + (u * u * (3 - 2 * u) - u) * (0.35 + 0.55 * staccato);
+          sc.steps.push(eased + punch * 0.38 * eased * (1 - eased));
+        }
+        continue;
+      }
       if (flow) {
-        // 以近似等距的手动缩放为主，只有个别步幅偏大，不随机跳切。
-        var hold = Math.max(1, opts.holdFrames || mode.holdFrames);
+        var hold = shake ? 1 : Math.max(1, opts.holdFrames || mode.holdFrames);
+        // 丝滑和手持模式沿用原运镜曲线。
         var weights = [0.85, 1.1, 0.92, 1.05, 1, 0.86, 1.12, 0.96, 1.1, 0.9, 1.14];
         var total = 0;
         sc.steps = [0];
         for (var j = 1; j <= stepCount; j++) {
           var weight = weights[(j + 3 * s) % weights.length];
           var advance = 1 + staccato * (weight - 1) + (j % 5 === 0 ? 0.32 * punch : 0);
+          if (shake) {
+            var sample = (j - 0.5) / stepCount * (SHAKE_WIDTHS.length - 1);
+            var kWidth = Math.floor(sample);
+            advance = Math.pow(SHAKE_WIDTHS[kWidth] - SHAKE_WIDTHS[kWidth + 1], 0.7 + punch * 0.5);
+          }
           if (j % hold === 0 || j === stepCount) total += advance;
           sc.steps.push(total);
         }
         for (var h = 1; h <= stepCount; h++) sc.steps[h] /= total;
         continue;
       }
-      var steps = buildSteps(rnd, stepCount + 1, {
+      var wildSteps = Math.min(stepCount, Math.max(1, spanFrames - 1));
+      var steps = buildSteps(rnd, wildSteps + 1, {
         staccato: staccato,
         punch: punch,
         hold: opts.holdFrames === undefined ? mode.holdFrames : opts.holdFrames
       });
       if (wild) {
         // 前半段保留主体，后半段分步缩小，落位后定格至下一拍。
-        for (var key = 1; key < stepCount; key++) {
-          var phase = key / stepCount;
-          steps[key] = Math.min(phase * 1.08, 0.6 * steps[key] + 0.4 * phase);
+        for (var key = 1; key < wildSteps; key++) {
+          var phase = key / wildSteps;
+          steps[key] = 0.68 * steps[key] + 0.32 * (1 - Math.pow(1 - phase, 2));
         }
       } else if (sc.beatStrong && steps.length > 2 && staccato > 0.05) {
         steps[1] = Math.max(steps[1], 0.3 + rnd() * 0.28);
@@ -401,7 +445,9 @@
       staccato: staccato,
       punch: punch,
       cutRatio: cutRatio,
+      holdFrames: opts.holdFrames || 1,
       motionMode: opts.intensity,
+      shakeStrength: shake ? shakeStrength : 0,
       beats: beats,
       bpm: beat.bpm || 143,
       intensity: opts.intensity,
@@ -439,6 +485,13 @@
       step: stepIdx
     };
   }
+
+  // 从播放起点计数，避免反向播放时第一帧只显示一个视频帧。
+  PLL.flowSample = function (plan, playbackTime) {
+    var rate = plan.motionFps;
+    var tick = Math.floor(playbackTime * rate + 1e-6);
+    return plan.reverse ? Math.max(0, Math.round(plan.duration * rate) - tick) : tick;
+  };
 
   PLL.buildPlan = buildPlan;
   PLL.locate = locate;

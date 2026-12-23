@@ -15,12 +15,17 @@
     this.name = "";
     this.bpm = 0;
     this.loadId = 0;
+    this.loading = false;
+    this.files = Object.create(null);
   }
 
   Engine.prototype.init = function () {
-    if (this.ctx) return this.ctx;
+    if (this.ctx && this.ctx.state !== "closed") return this.ctx;
+    this.dest = null;
+    this.stopSource();
     var C = window.AudioContext || window.webkitAudioContext;
     if (!C) return null;
+    requestPlaybackSession();
     this.ctx = new C();
     this.gain = this.ctx.createGain();
     this.gain.gain.value = 0.9;
@@ -28,28 +33,47 @@
     return this.ctx;
   };
 
-  Engine.prototype.resume = function () {
-    if (this.ctx && (this.ctx.state === "suspended" || this.ctx.state === "interrupted")) {
-      this.ctx.resume().catch(function () {});
+  // 保留解码后的配乐，仅重建卡住的输出设备和节点。
+  Engine.prototype.resetOutput = function () {
+    this.stopSource();
+    var old = this.ctx;
+    if (this.gain) this.gain.disconnect();
+    this.ctx = this.gain = this.dest = this.resuming = null;
+    if (old && old.state !== "closed" && old.close) {
+      try { old.close().catch(function () {}); } catch (_) {}
     }
   };
 
-  // 内置曲目和上传的音乐共用解码、循环、跳转和导出时钟。
-  Engine.prototype.load = function (source, name, preset) {
-    var self = this;
-    var id = ++this.loadId;
+  function requestPlaybackSession() {
+    try {
+      if (navigator.audioSession && navigator.audioSession.type !== "playback")
+        navigator.audioSession.type = "playback";
+    } catch (_) { /* 部分 WebView 由宿主控制音频会话 */ }
+  }
+
+  Engine.prototype.resume = function () {
+    requestPlaybackSession();
     var ctx = this.init();
-    if (!ctx) return Promise.reject(new Error("请使用支持音频播放的浏览器"));
+    if (!ctx || ctx.state === "running" || this.resuming === ctx) return;
+    this.resuming = ctx;
+    var self = this;
+    function done() { if (self.resuming === ctx) self.resuming = null; }
+    try { ctx.resume().then(done, done); } catch (_) { done(); }
+  };
+
+  function readAsset(source) {
     /* 内置曲目走 XHR 读包内文件，不走 fetch。
        小工具容器 CSP 禁止网页直接联网，fetch 属于网络请求 API，
        即使目标是同源包内文件也可能被拦截；XHR 读同源包内资源是
        纯资源加载路径，在容器内可用，且 Chrome 61 完全支持。 */
-    var bytes = typeof source === "string" ? new Promise(function (resolve, reject) {
+    return new Promise(function (resolve, reject) {
       var xhr = new XMLHttpRequest();
       xhr.open("GET", source, true);
       xhr.responseType = "arraybuffer";
       xhr.onload = function () {
-        if (xhr.status >= 200 && xhr.status < 300 && xhr.response) {
+        // 部分离线 WebView 读取包内文件时返回状态 0。
+        if ((xhr.status === 0 || (xhr.status >= 200 && xhr.status < 300)) &&
+            xhr.response && xhr.response.byteLength) {
           resolve(xhr.response);
         } else {
           reject(new Error("音乐加载失败"));
@@ -59,12 +83,36 @@
       xhr.ontimeout = function () { reject(new Error("音乐加载超时")); };
       xhr.timeout = 8000;
       xhr.send();
+    });
+  }
+
+  Engine.prototype.preload = function (source) {
+    var cache = this.files;
+    if (!cache[source]) {
+      cache[source] = readAsset(source).catch(function () {
+        return readAsset(source);
+      });
+      cache[source].catch(function () { delete cache[source]; });
+    }
+    return cache[source];
+  };
+
+  // 内置曲目和上传的音乐共用解码、循环、跳转和导出时钟。
+  Engine.prototype.load = function (source, name, preset) {
+    var self = this;
+    var id = ++this.loadId;
+    var ctx = this.init();
+    if (!ctx) return Promise.reject(new Error("请使用支持音频播放的浏览器"));
+    var bytes = typeof source === "string" ? this.preload(source).then(function (data) {
+      // decodeAudioData 会转移 ArrayBuffer 的所有权，缓存始终保留原始字节。
+      return data.slice(0);
     }) : new Promise(function (resolve, reject) {
       var reader = new FileReader();
       reader.onload = function () { resolve(reader.result); };
       reader.onerror = function () { reject(new Error("音乐读取失败")); };
       reader.readAsArrayBuffer(source);
     });
+    self.loading = true;
     return bytes.then(function (data) {
       return new Promise(function (resolve, reject) {
         ctx.decodeAudioData(data, resolve, reject);
@@ -73,13 +121,21 @@
       if (id !== self.loadId) return false;
       var analysis = preset || PLL.analyzeBuffer(buffer);
       self.stop();
+      self.loading = false;
       self.buffer = buffer;
+      self.aacSource = typeof source === "string" ? source.replace(/\.mp3$/, ".aac") : null;
       self.duration = buffer.duration;
       self.name = name;
       self.beats = analysis.beats;
       self.bpm = analysis.bpm;
       self.ioi = analysis.ioi;
+      self.phase = analysis.phase || 0;
       return true;
+    }).catch(function (err) {
+      if (id !== self.loadId) return false;
+      self.loading = false;
+      if (typeof source === "string") delete self.files[source];
+      throw err;
     });
   };
 

@@ -36,6 +36,8 @@
 
   PhotoStore.prototype.addFiles = function (files) {
     var self = this;
+    var batch = new PhotoStore();
+    var target = self.items;
     var list = [];
     for (var i = 0; i < files.length; i++) list.push(files[i]);
     var jobs = list.map(function (f) {
@@ -43,7 +45,7 @@
         return Promise.resolve(null);
       }
       var url = URL.createObjectURL(f);
-      return self.loadUrl(url, f.name, false).catch(function () {
+      return batch.loadUrl(url, f.name, true).catch(function () {
         try {
           URL.revokeObjectURL(url);
         } catch (e) {}
@@ -51,9 +53,14 @@
       });
     });
     return Promise.all(jobs).then(function (res) {
-      return res.filter(function (x) {
-        return !!x;
-      });
+      // 解码完成的先后顺序不应改变用户选图的顺序。
+      if (target !== self.items) {
+        batch.clear();
+        return [];
+      }
+      var added = res.filter(Boolean);
+      added.forEach(function (item) { self.items.push(item); });
+      return added;
     });
   };
 
@@ -80,7 +87,7 @@
       var img = new Image();
       img.onload = function () {
         var item = self.get(id);
-        if (!item) return resolve(null);
+        if (!item) { URL.revokeObjectURL(url); return resolve(null); }
         if (item.url) {
           try {
             URL.revokeObjectURL(item.url);
@@ -95,6 +102,7 @@
         resolve(item);
       };
       img.onerror = function () {
+        URL.revokeObjectURL(url);
         reject(new Error("替换失败"));
       };
       img.src = url;

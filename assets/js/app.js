@@ -17,17 +17,29 @@
     "16:9": { 720: [1280, 720], 1080: [1920, 1080] }
   };
 
-  /* 运镜三档的默认参数：模式名 → 采样率 + 顿挫脚本 */
+  /* 运镜模式的默认采样率与顿挫参数 */
   var MOTION_DEFAULTS = {
     smooth: { motionFps: 30, staccato: 0, holdFrames: 1, punch: 16, cutPct: 0 },
-    flow: { motionFps: 5, staccato: 72, holdFrames: 1, punch: 60, cutPct: 0 },
+    flow: { motionFps: 10, staccato: 72, holdFrames: 1, punch: 60, cutPct: 0 },
+    shake: { motionFps: 10, staccato: 72, holdFrames: 1, punch: 60, cutPct: 0 },
     wild: { motionFps: 6, staccato: 86, holdFrames: 3, punch: 82, cutPct: 0 }
   };
 
   var state = {
     anchorMode: "random",
+    template: "zoom",
+    direction: "out",
+    flash: "black",
+    repeat: "loop",
+    effects: {carousel: 65, bounce: 48},
+    ease: 45,
     intensity: "flow",
-    motionFps: 5,
+    tempo: "fast",
+    shakeStrength: 40,
+    shakeNest: 28,
+    toss: "up",
+    approach: "out",
+    motionFps: 10,
     staccato: 72,
     holdFrames: 1,
     punch: 60,
@@ -45,11 +57,13 @@
     rotDeg: 2.6,
     grain: 35,
     vig: 30,
-    seed: 20261209,
+    seed: freshSeed(),
     music: "01",
     res: "1080"
   };
 
+  function freshSeed() { return Math.floor(Math.random() * 4294967295) + 1; }
+  var defaults = JSON.parse(JSON.stringify(state));
   var store = new PLL.PhotoStore();
   var engine = new PLL.AudioEngine();
   var renderer = new PLL.Renderer();
@@ -104,6 +118,29 @@
     player.attach(renderer, engine);
     player.onTick = onTick;
     player.onEnd = onEnd;
+    player.onBlocked = function () {
+      toast("音频已中断，轻点播放继续");
+    };
+    function leave() { player.hide(); }
+    function enter() {
+      if (document.hidden) return;
+      if (exporting || !plan) player.resumeOnShow = false;
+      player.show();
+    }
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) leave();
+      else enter();
+    });
+    window.addEventListener("pagehide", leave);
+    window.addEventListener("pageshow", enter);
+    window.addEventListener("focus", enter);
+    // 在手势同步调用栈中激活音频，避免等待文件选择或解码后失去激活资格。
+    function activateAudio() {
+      if (!document.hidden && !exporting && (!engine.ctx || engine.ctx.state !== "running"))
+        engine.resume();
+    }
+    document.addEventListener("touchend", activateAudio, {capture:true, passive:true});
+    document.addEventListener("click", activateAudio, true);
 
     applyWindowInfo();
     bindUI();
@@ -119,7 +156,7 @@
     }
 
 
-    Promise.all([loadDemo(), loadTrack("01").catch(function () {
+    Promise.all([loadDemo(), restoreTrack().catch(function () {
       state.music = "";
       syncMusicButtons();
       toast("音乐载入失败，请重新选择音乐");
@@ -130,9 +167,8 @@
       .then(function () {
         previewEls.loading.setAttribute("hidden", "hidden");
         if (previewEls.loading.parentNode) previewEls.loading.parentNode.removeChild(previewEls.loading);
-        setTimeout(function () {
-          if (plan && !player.playing && engine.ctx && engine.ctx.state === "running") player.play(0);
-        }, 320);
+        if (plan && !exporting && !player.playing && !document.hidden && engine.buffer &&
+            engine.ctx && engine.ctx.state === "running") player.play(0);
       })
       .catch(function (e) {
         toast("照片加载失败，请重新选择");
@@ -202,6 +238,8 @@
   /* ---------------- 计划重建 ---------------- */
   function rebuild(keepTime) {
     if (!store.items.length) return Promise.resolve();
+    $("stage").classList.remove("empty");
+    $("shuffleBtn").disabled = $("clearPhotos").disabled = false;
     var t = keepTime ? player.time() : 0;
     var beat = beatData();
     var style = PLL.STYLES[state.style];
@@ -210,11 +248,21 @@
 
     plan = PLL.buildPlan({
       photos: store.items,
+      template: state.template,
+      repeat: state.repeat === "loop",
+      effect: (state.effects[state.template] || 0) / 100,
+      flash: state.flash,
+      toss: state.toss,
+      approach: state.approach,
       beat: beat,
       seed: state.seed,
+      previousEntry: state.previousEntry,
       intensity: state.intensity,
+      tempo: state.tempo,
+      reverse: state.direction === "in",
+      shakeStrength: state.shakeStrength / 100,
       anchorMode: state.anchorMode,
-      nestPct: state.nest,
+      nestPct: state.intensity === "shake" ? state.shakeNest : state.nest,
       rotDeg: state.rotDeg,
       durationMode: state.durationMode,
       style: state.style,
@@ -227,6 +275,15 @@
       outro: state.outro
     });
 
+    plan.template = state.template;
+
+    plan.ease = state.ease / 100;
+    plan.reverse = state.template === "zoom" && state.direction === "in";
+    if (plan.reverse) {
+      plan.scenes.forEach(function (scene, index) {
+        scene.photoIndex = (plan.scenes.length - 1 - index) % store.items.length;
+      });
+    }
     renderer.setContent(plan, store.items, style, {
       grain: state.grain / 100,
       vignette: state.vig / 100
@@ -248,7 +305,7 @@
   }
 
   function beatData() {
-    return { beats: engine.beats, ioi: engine.ioi || 0.42, bpm: engine.bpm || 143,
+    return { phase: engine.phase, beats: engine.beats, ioi: engine.ioi || 0.42, bpm: engine.bpm || 143,
       duration: engine.duration || 13.4 };
   }
 
@@ -268,9 +325,10 @@
 
   function updateHints() {
     var n = store.items.length;
-    previewEls.photoHint.textContent = n + " 张 · 建议 5–20 张";
+    previewEls.photoHint.textContent = n + " 张";
     previewEls.musicNote.textContent = engine.name ? engine.name + " · " + U.formatTime(engine.duration) : "选择音乐";
     var hint;
+    if (!plan) return;
     var coversAll = plan ? plan.scenes.length >= n : true;
     if (state.durationMode === "auto") {
       hint = "智能时长 · 每张照片至少出现一次";
@@ -284,12 +342,20 @@
       hint = plan.duration > engine.duration ? "音乐将循环播放至片尾" : "音乐将随画面结束";
     }
     $("durationHint").textContent = "成片 " + U.formatTime(plan.duration) + " · " + hint;
+    if (state.template !== "zoom") {
+      markOn("repeatChips", "repeat", state.durationMode === "auto" ? state.repeat : "");
+      var repeatHint = state.repeat === "loop" ? "不足 8 秒时，按顺序重复照片" : "每张照片仅使用一次";
+      if (state.durationMode !== "auto") repeatHint = "当前时长由音乐页指定，选择上方任一选项可恢复智能时长";
+      $("repeatNote").textContent = repeatHint + " · " + U.formatTime(plan.duration) + " · " + plan.scenes.length + " 幕";
+    }
     previewEls.intensityNote.textContent =
-      state.intensity === "smooth"
+      state.direction === "in" ? "逐层放大" : state.intensity === "smooth"
         ? "连续运镜 · 平滑拉远"
         : state.intensity === "wild"
         ? "分步缩小 · 落位定格"
-        : "逐格拉远 · 手动卡点";
+        : state.intensity === "shake"
+        ? "逐格拉远 · 手持跟移"
+        : "短暂停留 · 逐格卡点";
   }
 
   /* ---------------- 播放 ---------------- */
@@ -339,20 +405,108 @@
     }
   }
 
+  function randomizeEntry() {
+    state.seed = freshSeed();
+    if (!plan || plan.template !== "zoom") return;
+    var entry = plan.scenes[plan.reverse ? plan.scenes.length - 1 : 1];
+    state.previousEntry = entry && entry.anchorName;
+  }
+
   function togglePlay() {
     if (!plan) return;
+    if (player.playing && engine.buffer && (!engine.ctx || engine.ctx.state !== "running" ||
+        (performance.now() - player.lastAdvance > 500 && player.time() <= player.lastTime))) {
+      player.recover();
+      return;
+    }
     engine.resume();
     if (player.playing) {
       player.pause();
       setPlayingUI(false);
     } else {
+      if (!player.offset && state.template === "zoom" && state.anchorMode === "random") {
+        randomizeEntry();
+        rebuild(false);
+      }
       player.play(player.offset);
-      setPlayingUI(true);
     }
   }
 
   /* ---------------- UI 绑定 ---------------- */
   function bindUI() {
+    function replay() {
+      player.pause();
+      engine.resume();
+      return rebuild(false).then(function () { if (plan) player.play(0); });
+    }
+    bindChips("templateChips", "template", function (value) {
+      var changed = value !== state.template;
+      state.template = value;
+      $("flashOptions").hidden = value === "zoom";
+      if (value !== "zoom") {
+        $("effectLabel").textContent = value === "carousel" ? "推近幅度" : "滚动幅度";
+        $("effectRange").value = state.effects[value];
+        $("effectVal").textContent = state.effects[value] + "%";
+      }
+      $("zoomOptions").hidden = value !== "zoom";
+      $("bounceOptions").hidden = value !== "bounce";
+      document.querySelector('[data-tab="compose"]').hidden = value !== "zoom";
+      if (changed) return chooseMusic(preferred[value]);
+      return replay();
+    });
+    bindChips("repeatChips", "repeat", function (v) {
+      state.repeat = v;
+      state.durationMode = "auto";
+      markOn("durationChips", "duration", "auto");
+      return replay();
+    });
+    bindSlider("effectRange", "effectVal", function (v) {
+      state.effects[state.template] = v;
+      return v + "%";
+    });
+    bindChips("tempoChips", "tempo", function (value) {
+      state.tempo = value;
+      return replay();
+    });
+    bindChips("directionChips", "direction", function (value) {
+      state.direction = value;
+      return replay();
+    });
+    ["toss", "approach"].forEach(function (key) {
+      bindChips(key + "Chips", key, function (value) {
+        state[key] = value;
+        return replay();
+      });
+    });
+    bindChips("flashChips", "flash", function (value) {
+      state.flash = value;
+      return replay();
+    });
+    $("restyleBtn").addEventListener("click", function () {
+      closeSheets();
+      state.activeTab = "motion";
+      state.panelOpen = true;
+      syncPanel();
+      $("templateChips").parentNode.scrollTop = 0;
+    });
+    $("followGuide").addEventListener("click", function () {
+      toast("点右上角「···」，再点作者旁的「关注」");
+    });
+    $("shareTool").addEventListener("click", async function () {
+      var mt = window.xhs && window.xhs.miniTool;
+      if (!mt || typeof mt.share !== "function") {
+        toast("请在小红书 App 全屏打开，点右上角「···」分享");
+        return;
+      }
+      this.disabled = true;
+      try {
+        await mt.share({ type: "card" });
+      } catch (err) {
+        toast(err && err.errCode == 15503 ? "今天的分享次数已达上限" : "请在小红书 App 全屏打开后分享");
+      } finally {
+        this.disabled = false;
+      }
+    });
     previewEls.playBtn.addEventListener("click", togglePlay);
     if (previewEls.tlPlayBtn) previewEls.tlPlayBtn.addEventListener("click", togglePlay);
 
@@ -386,15 +540,18 @@
     $("fileInput").addEventListener("change", function (e) {
       var files = e.target.files;
       if (!files || !files.length) return;
+      e.target.disabled = true;
       toast("正在读入 " + files.length + " 张照片…");
       store
         .addFiles(files)
         .then(function (added) {
+          e.target.disabled = false;
           e.target.value = "";
           if (!added.length) {
             toast("没有可用的图片");
             return;
           }
+          if (state.anchorMode === "random") randomizeEntry();
           var firstBatch = !hasUserPhotos;
           if (firstBatch) {
             hasUserPhotos = true;
@@ -406,6 +563,7 @@
           });
         })
         .catch(function (err) {
+          e.target.disabled = false;
           toast(err.message || "添加失败");
         });
     });
@@ -430,7 +588,67 @@
         });
     });
 
+    $("clearPhotos").onclick = function () { if (store.items.length) openSheet("clearSheet"); };
+    $("confirmClear").onclick = function () {
+      closeSheets();
+      player.pause();
+      player.offset = 0;
+      player.setDuration(0);
+      setPlayingUI(false);
+      plan = lastResult = state.textPhotoId = pendingReplaceId = null;
+      store.clear();
+      hasUserPhotos = true;
+      $("stage").classList.add("empty");
+      $("shuffleBtn").disabled = $("clearPhotos").disabled = true;
+      renderer.clearCaches();
+      renderer.plan = renderer.photos = null;
+      [previewEls.canvas, previewEls.bgCanvas].forEach(function (c) { c.width = c.width; });
+      previewEls.tlFill.style.width = previewEls.tlKnob.style.left = "0%";
+      previewEls.tlBeats.innerHTML = "";
+      previewEls.timeText.textContent = "0.0s / 0.0s";
+      previewEls.beatText.textContent = $("durationHint").textContent = "请添加照片";
+      previewEls.photoHint.textContent = "0 张";
+      $("repeatNote").textContent = "";
+      renderStrip();
+      syncTextPanel();
+    };
+    $("resetStyle").onclick = function () {
+      ["style","grain","vig"].forEach(function (key) { state[key] = defaults[key]; });
+      syncSliders();
+      syncChips();
+      rebuild(true);
+    };
+    $("resetCompose").onclick = function () {
+      ["anchorMode","nest","shakeNest","rotDeg"].forEach(function (k) { state[k] = defaults[k]; });
+      syncChips();
+      syncSliders();
+      replay();
+    };
+    $("resetMotion").onclick = function () {
+      if (state.template === "zoom") {
+        applyMotionPreset(state.intensity);
+        state.tempo = defaults.tempo;
+        state.ease = defaults.ease;
+        state.shakeStrength = defaults.shakeStrength;
+        state.intro = defaults.intro;
+        state.outro = defaults.outro;
+        syncChips();
+        state.direction = defaults.direction;
+        markOn("directionChips","direction",state.direction);
+        syncSliders();
+      } else {
+        var keys = state.template === "bounce" ? ["flash","approach","toss","repeat"] : ["repeat"];
+        keys.forEach(function (k) { state[k] = defaults[k]; markOn(k+"Chips",k,state[k]); });
+        state.durationMode = defaults.durationMode;
+        syncChips();
+        var v = state.effects[state.template] = defaults.effects[state.template];
+        $("effectRange").value = v;
+        $("effectVal").textContent = v + "%";
+      }
+      replay();
+    };
     $("shuffleBtn").addEventListener("click", function () {
+      if (state.anchorMode === "random") randomizeEntry();
       var rnd = PLL.rng.create(Math.floor(Math.random() * 1e9));
       store.shuffle(rnd);
       rebuild(true).then(function () {
@@ -440,6 +658,7 @@
 
     bindChips("anchorChips", "anchor", function (v) {
       state.anchorMode = v;
+      if (v === "random") { randomizeEntry(); return replay(); }
       return rebuild(true);
     });
     bindChips("styleChips", "style", function (v) {
@@ -471,18 +690,22 @@
     var seg = $("intensitySeg");
     Array.prototype.forEach.call(seg.querySelectorAll(".seg-item"), function (btn) {
       btn.addEventListener("click", function () {
+        player.pause();
+        engine.resume();
         state.intensity = btn.getAttribute("data-intensity");
         applyMotionPreset(state.intensity);
         syncSeg();
-        syncMotionSliders();
-        rebuild(true).then(function () {
-          updateHints();
+        syncSliders();
+        rebuild(false).then(function () {
+          if (plan) player.play(0);
         });
       });
     });
 
-    $("bgmBtn").addEventListener("click", function () { chooseMusic("01"); });
-    $("bgmBtn2").addEventListener("click", function () { chooseMusic("02"); });
+    Object.keys(tracks).forEach(function (id) {
+      $(tracks[id].button).addEventListener("click", function () { chooseMusic(id); });
+      engine.preload(tracks[id].src);
+    });
     $("musicInput").addEventListener("change", function (e) {
       var file = e.target.files && e.target.files[0];
       e.target.value = "";
@@ -490,7 +713,8 @@
     });
 
     bindSlider("nestRange", "nestVal", function (v) {
-      state.nest = v;
+      if (state.intensity === "shake") state.shakeNest = v;
+      else state.nest = v;
       return v + "%";
     });
     bindSlider("rotRange", "rotVal", function (v) {
@@ -506,6 +730,14 @@
       return v + "%";
     }, true);
 
+    bindSlider("easeRange", "easeVal", function (v) {
+      state.ease = v;
+      return v + "%";
+    });
+    bindSlider("shakeStrengthRange", "shakeStrengthVal", function (v) {
+      state.shakeStrength = v;
+      return v + "%";
+    });
     bindSlider("mfpsRange", "mfpsVal", function (v) {
       var list = PLL.MOTION_FPS_CHOICES || [5, 6, 8, 10, 15, 20, 30];
       state.motionFps = list[PLL.util.clamp(v, 0, list.length - 1)];
@@ -542,6 +774,9 @@
     });
 
     $("exportBtn").addEventListener("click", function () {
+      if (!plan) return toast("请先添加照片");
+      $("exportSheet").classList.remove("done");
+      $("exportTitle").textContent = "导出视频";
       openSheet("exportSheet");
       updateExportInfo();
       $("expResult").setAttribute("hidden", "hidden");
@@ -597,6 +832,7 @@
   }
 
   function syncChips() {
+    markOn("tempoChips", "tempo", state.tempo);
     markOn("anchorChips", "anchor", state.anchorMode);
     markOn("styleChips", "style", state.style);
     markOn("ratioChips", "ratio", state.ratio);
@@ -615,36 +851,87 @@
 
   function syncSeg() {
     var seg = $("intensitySeg");
+    var smooth = state.intensity === "smooth";
+    $("easeRange").parentNode.hidden = !smooth;
+    ["mfpsRange", "stacRange", "punchRange"].forEach(function (id) {
+      $(id).parentNode.hidden = smooth;
+    });
+    $("rotRange").parentNode.hidden = smooth;
+    $("cutRange").parentNode.hidden = state.intensity !== "wild";
+    $("shakeStrengthRow").hidden = state.intensity !== "shake";
     Array.prototype.forEach.call(seg.querySelectorAll(".seg-item"), function (b) {
       b.className = b.getAttribute("data-intensity") === state.intensity ? "seg-item is-on" : "seg-item";
     });
   }
 
+  var tracks = {
+    "01": {button:"bgmBtn", src:"./assets/bgm.mp3"},
+    "02": {button:"bgmBtn2", src:"./assets/bgm-1.mp3"},
+    carousel: {button:"carouselBtn", src:"./assets/carousel.mp3", bpm:128, phase:0.21},
+    black: {button:"blackBtn", src:"./assets/black.mp3", bpm:125, phase:0.38}
+  };
+  var preferred = {zoom:"01", carousel:"carousel", bounce:"black"};
+  var musicKey = "zoop.music.v1";
+
+  async function restoreTrack() {
+    var mt = window.xhs && window.xhs.miniTool;
+    var id = "01";
+    if (mt && typeof mt.getStorage === "function") {
+      try {
+        var saved = await mt.getStorage({ key: musicKey });
+        var choice = saved.data && JSON.parse(saved.data);
+        if (typeof choice === "string") choice = {zoom:choice};
+        Object.keys(preferred).forEach(function (mode) {
+          if (choice && Object.prototype.hasOwnProperty.call(tracks, choice[mode])) preferred[mode] = choice[mode];
+        });
+        id = preferred.zoom;
+      } catch (err) { /* 首次启动或当前容器不提供缓存。 */ }
+    }
+    if (engine.loadId) return;
+    if (await loadTrack(id)) {
+      state.music = id;
+      syncMusicButtons();
+    }
+  }
+
   function loadTrack(id, file) {
     if (file) return engine.load(file, file.name);
-    return engine.load(id === "01" ? "./assets/bgm.mp3" : "./assets/bgm-1.mp3",
-      "Track " + id, id === "01" ? PLL.PRESET_BEATS : null);
+    var song = tracks[id], preset = id === "01" ? PLL.PRESET_BEATS : null;
+    if (song.bpm) {
+      preset = {bpm:song.bpm, ioi:60 / song.bpm, phase:song.phase, beats:[]};
+      for (var t = song.phase; t < 22; t += preset.ioi) preset.beats.push({t:t, s:1});
+    }
+    return engine.load(song.src, $(song.button).textContent, preset);
   }
 
   function chooseMusic(id, file) {
     player.pause();
     engine.resume();
     previewEls.musicNote.textContent = "正在读取音乐…";
-    loadTrack(id, file).then(function (loaded) {
+    var mode = state.template;
+    return loadTrack(id, file).then(function (loaded) {
       if (!loaded) return;
       player.pause();
       state.music = id;
       syncMusicButtons();
-      return rebuild(false).then(function () { player.play(0); });
-    }).catch(function () {
-      updateHints();
-      toast("无法播放这首音乐，请换一首再试");
+      var mt = window.xhs && window.xhs.miniTool;
+      if (!file) preferred[mode] = id;
+      if (!file && mt && typeof mt.setStorage === "function") {
+        try {
+          Promise.resolve(mt.setStorage({ key: musicKey, data: JSON.stringify(preferred) })).catch(function () {});
+        } catch (err) { /* 缓存不可用时仍可播放。 */ }
+      }
+      return rebuild(false).then(function () { if (plan) player.play(0); });
+    }, function () {
+      toast("音乐载入失败，保留原配乐");
+      return rebuild(false);
     });
   }
 
   function syncMusicButtons() {
-    ["bgmBtn", "bgmBtn2"].forEach(function (id, index) {
-      var active = state.music === (index ? "02" : "01");
+    Object.keys(tracks).forEach(function (key) {
+      var id = tracks[key].button;
+      var active = state.music === key;
       $(id).classList.toggle("is-on", active);
       $(id).setAttribute("aria-pressed", String(active));
     });
@@ -708,8 +995,13 @@
 
   function syncSliders() {
     syncMotionSliders();
-    $("nestRange").value = state.nest;
-    $("nestVal").textContent = state.nest + "%";
+    $("easeRange").value = state.ease;
+    $("easeVal").textContent = state.ease + "%";
+    $("shakeStrengthRange").value = state.shakeStrength;
+    $("shakeStrengthVal").textContent = state.shakeStrength + "%";
+    var nest = state.intensity === "shake" ? state.shakeNest : state.nest;
+    $("nestRange").value = nest;
+    $("nestVal").textContent = nest + "%";
     $("rotRange").value = Math.round(state.rotDeg * 10);
     $("rotVal").textContent = state.rotDeg.toFixed(1) + "°";
     $("grainRange").value = state.grain;
@@ -721,6 +1013,8 @@
   /* ---------------- 照片条 ---------------- */
   function renderStrip() {
     var strip = previewEls.strip;
+    if (dragState) finishDrag(false);
+    var left = strip.scrollLeft;
     strip.innerHTML = "";
     var frag = document.createDocumentFragment();
 
@@ -756,151 +1050,99 @@
     frag.appendChild(add);
 
     strip.appendChild(frag);
+    strip.scrollLeft = left;
   }
 
   var dragState = null;
 
-  /* 长按阈值：按下后超过这个时间且没移动，就判定为「长按唤出菜单」，
-     不再进入拖拽排序，避免两种手势互相吞掉对方的点击。 */
-  var LONG_PRESS_MS = 260;
-  var DRAG_SLOP = 8;
-
+  // 普通滑动交给系统，仅在静止长按后拦截触摸滚动。
   function bindPhotoCard(wrap) {
     var card = wrap.querySelector(".pc-card");
-    /* 本轮指针交互是否已被消费（长按开了菜单 / 拖拽换了位置），
-       消费过就不再派发 click，防止菜单刚弹出来又被 click 关掉。 */
-    var consumed = false;
-
-    card.addEventListener("pointerdown", function (e) {
-      if (e.button !== undefined && e.button !== 0) return;
-      consumed = false;
-      var id = wrap.getAttribute("data-id");
-      var index = Number(wrap.getAttribute("data-index"));
-      var st = {
-        id: id,
-        index: index,
-        startX: e.clientX,
-        startY: e.clientY,
-        dragging: false,
-        moved: false,
-        longPressed: false,
-        wrap: wrap,
-        timer: null
-      };
-      st.timer = setTimeout(function () {
-        /* 只有「还按着、且没移动」才升级成长按 */
-        if (dragState !== st || st.moved) return;
-        st.longPressed = true;
-        consumed = true;
-        dragState = null;
+    var blocked = false;
+    function press(e) {
+      if (dragState || e.button > 0 || (e.touches && e.touches.length !== 1)) return;
+      var point = e.touches ? e.touches[0] : e;
+      blocked = false;
+      var strip = previewEls.strip;
+      var d = dragState = { wrap:wrap, touch:!!e.touches, x:point.clientX, y:point.clientY,
+        start:point.clientX, left:strip.scrollLeft, index:Number(wrap.dataset.index),
+        block:function () { blocked = true; } };
+      d.timer = setTimeout(function () {
+        if (d !== dragState || strip.scrollLeft !== d.left || store.items.length < 2) return;
+        blocked = d.active = true;
+        d.cards = strip.querySelectorAll(".pc");
+        d.step = d.cards[1].offsetLeft - d.cards[0].offsetLeft;
+        d.target = d.index;
+        wrap.classList.add("is-dragging");
         vibrate();
-        openPhotoSheet(id);
-      }, LONG_PRESS_MS);
-      dragState = st;
-    });
-
-    card.addEventListener("click", function (e) {
-      if (consumed) {
-        consumed = false;
-        return;
-      }
-      e.preventDefault();
-      openPhotoSheet(wrap.getAttribute("data-id"));
-    });
+        d.frame = requestAnimationFrame(dragFrame);
+      }, 340);
+    }
+    card.addEventListener("touchstart", press, {passive:true});
+    card.addEventListener("pointerdown", function (e) { if (e.pointerType !== "touch") press(e); });
+    card.oncontextmenu = function () { return false; };
+    card.onclick = function (e) {
+      if (blocked && e.detail) return;
+      openPhotoSheet(wrap.dataset.id);
+    };
   }
 
-  document.addEventListener("pointermove", function (e) {
-    if (!dragState) return;
-    var ds = dragState;
-    var dx = e.clientX - ds.startX;
-    var dy = e.clientY - ds.startY;
-
-    if (!ds.dragging) {
-      /* 还没进入拖拽：超过阈值才升级为拖拽，否则继续等长按定时器 */
-      if (Math.abs(dx) <= DRAG_SLOP && Math.abs(dy) <= DRAG_SLOP) return;
-      if (ds.longPressed) return;
-      clearTimeout(ds.timer);
-      ds.moved = true;
-      /* 横向位移明显大于纵向才认为是排序拖拽，否则交给外层横滑滚动 */
-      if (Math.abs(dx) <= Math.abs(dy) * 1.2) {
-        dragState = null;
-        return;
-      }
-      ds.dragging = true;
-      ds.wrap.classList.add("is-dragging");
-      previewEls.strip.style.overflowX = "hidden";
-      vibrate();
+  function dragFrame(now) {
+    var d = dragState;
+    if (!d || !d.active) return;
+    var strip = previewEls.strip, r = strip.getBoundingClientRect();
+    var dt = d.last ? Math.min(40, now - d.last) : 16;
+    d.last = now;
+    var edge = Math.max(0, d.x - r.right + 44) - Math.max(0, r.left + 44 - d.x);
+    if (d.moved && edge) strip.scrollLeft += Math.sign(edge) * Math.ceil(Math.min(1, Math.abs(edge)/44) * dt * 0.55);
+    var dx = d.x - d.start + strip.scrollLeft - d.left;
+    dx = U.clamp(dx, -d.index*d.step, (d.cards.length-1-d.index)*d.step);
+    d.wrap.style.transform = "translateX(" + dx + "px)";
+    var target = d.index + Math.round(dx / d.step);
+    if (target !== d.target) {
+      d.target = target;
+      d.cards.forEach(function (el,i) {
+        if (el === d.wrap) return;
+        var shift = i > d.index && i <= target ? -1 : i < d.index && i >= target ? 1 : 0;
+        el.style.transform = "translateX(" + shift*d.step + "px)";
+      });
     }
+    d.frame = requestAnimationFrame(dragFrame);
+  }
 
-    ds.movedX = dx;
-    ds.wrap.style.transform = "translateX(" + dx + "px)";
-    ds.wrap.style.transition = "none";
-
-    var kids = previewEls.strip.querySelectorAll(".pc");
-    var target = -1;
-    for (var i = 0; i < kids.length; i++) {
-      /* 关键：跳过被拖拽的卡片，且用未变换的位置。
-         被拖的卡片带着 transform，getBoundingClientRect 会返回位移后的矩形，
-         会把指针位置误判成落在自己身上，导致 target 永远等于 index、排序失效。 */
-      if (kids[i] === ds.wrap) continue;
-      var r = kids[i].getBoundingClientRect();
-      if (e.clientX >= r.left && e.clientX <= r.right) {
-        target = i;
-        break;
-      }
+  function movePhoto(e) {
+    var d = dragState;
+    if (!d || !!e.touches !== d.touch) return;
+    var p = d.touch ? e.touches[0] : e;
+    if (!d.active) {
+      if (Math.hypot(p.clientX-d.start,p.clientY-d.y) > 7) finishDrag(false);
+      return;
     }
-    /* 指针越过所有卡片时，落到最靠前/最后的方向上 */
-    if (target < 0 && kids.length) {
-      var lastRect = kids[kids.length - 1].getBoundingClientRect();
-      if (e.clientX > lastRect.right) target = kids.length - 1;
-    }
-    ds.target = target;
-    Array.prototype.forEach.call(kids, function (k, i) {
-      if (i === target && k !== ds.wrap) {
-        k.style.transform = "translateX(" + (dx > 0 ? -26 : 26) + "px)";
-      } else if (k !== ds.wrap) {
-        k.style.transform = "";
-      }
+    if (e.cancelable) e.preventDefault();
+    d.x = p.clientX;
+    if (Math.abs(d.x-d.start) > 5) d.moved = true;
+  }
+  function finishDrag(commit) {
+    var d = dragState;
+    if (!d) return;
+    dragState = null;
+    clearTimeout(d.timer);
+    cancelAnimationFrame(d.frame);
+    if (!commit || previewEls.strip.scrollLeft !== d.left) d.block();
+    if (!d.active) return;
+    d.wrap.classList.remove("is-dragging");
+    d.cards.forEach(function (card) { card.style.transform = ""; });
+    if (commit && store.moveTo(d.index,d.target)) rebuild(true);
+  }
+  document.addEventListener("touchstart", function (e) { if (e.touches.length > 1) finishDrag(false); }, {passive:true});
+  document.addEventListener("touchmove", movePhoto, {passive:false});
+  document.addEventListener("pointermove", movePhoto);
+  ["touchend","touchcancel","pointerup","pointercancel"].forEach(function (name) {
+    document.addEventListener(name, function (e) {
+      if (dragState && dragState.touch === !!e.touches) finishDrag(name === "touchend" || name === "pointerup");
     });
-    e.preventDefault();
   });
-
-  document.addEventListener("pointerup", function () {
-    if (!dragState) return;
-    var ds = dragState;
-    clearTimeout(ds.timer);
-    dragState = null;
-    previewEls.strip.style.overflowX = "auto";
-
-    if (ds.dragging) {
-      /* 拖拽结束：只有真的换了位置才重建，否则把位移复原 */
-      if (typeof ds.target === "number" && ds.target >= 0 && ds.target !== ds.index) {
-        store.moveTo(ds.index, ds.target);
-        rebuild(true).then(function () {
-          toast("已调整顺序");
-        });
-      } else {
-        ds.wrap.style.transform = "";
-        ds.wrap.style.transition = "";
-        ds.wrap.classList.remove("is-dragging");
-        Array.prototype.forEach.call(previewEls.strip.querySelectorAll(".pc"), function (k) {
-          k.style.transform = "";
-        });
-      }
-    }
-    /* 单击 / 长按不在这里重建 DOM —— 重建会销毁节点，让 click 永远派发不出来 */
-  });
-
-  document.addEventListener("pointercancel", function () {
-    if (!dragState) return;
-    clearTimeout(dragState.timer);
-    if (dragState.dragging) {
-      dragState.wrap.style.transform = "";
-      dragState.wrap.classList.remove("is-dragging");
-    }
-    dragState = null;
-    previewEls.strip.style.overflowX = "auto";
-  });
+  window.addEventListener("blur", function () { finishDrag(false); });
 
   /* ---------------- 布局与面板 ---------------- */
   function bindTabs() {
@@ -991,7 +1233,9 @@
   }
 
   function closeSheets() {
+    if (exporting || writingVideo) return toast("请等待处理完成或先取消导出");
     $("sheetMask").setAttribute("hidden", "hidden");
+    $("clearSheet").hidden = true;
     $("photoSheet").setAttribute("hidden", "hidden");
     $("exportSheet").setAttribute("hidden", "hidden");
   }
@@ -1054,12 +1298,17 @@
   }
 
   /* ---------------- 导出 ---------------- */
+  function exportBitrate() {
+    var fastCuts = state.template === "carousel" || state.template === "bounce";
+    return state.res === "1080" ? (fastCuts ? 12000000 : 7000000) : (fastCuts ? 6000000 : 4000000);
+  }
+
   function updateExportInfo() {
     if (!plan) return;
     var dim = RES[state.ratio][state.res];
     var mime = PLL.Exporter.supportedMime();
-    var fmt = mime.indexOf("mp4") >= 0 ? "MP4" : mime ? "WebM" : "";
-    var mb = (state.res === "1080" ? 7.0 : 4.0) * plan.duration / 8;
+    var fmt = PLL.canEncodeOffline() ? "MP4" : mime.indexOf("mp4") >= 0 ? "MP4" : mime ? "WebM" : "";
+    var mb = (exportBitrate() + 128000) * plan.duration / 8000000;
     $("expInfo").innerHTML =
       "分辨率 " + dim[0] + "×" + dim[1] +
       " · " + plan.fps + " FPS · " + plan.duration.toFixed(1) + "s<br/>" + fmt +
@@ -1070,8 +1319,16 @@
   }
 
   function startExport() {
-    if (exporting) return;
+    if (exporting || writingVideo) return;
     if (!plan || !store.items.length) return;
+    if (engine.loading) return toast("音乐正在加载，请稍后再导出");
+    if (!engine.buffer || !engine.buffer.length) {
+      closeSheets();
+      state.activeTab = "music";
+      state.panelOpen = true;
+      syncPanel();
+      return toast("配乐未加载，请重新选择音乐后导出");
+    }
     if (!PLL.Exporter.canRecord()) {
       toast("当前设备不支持导出视频");
       return;
@@ -1087,6 +1344,7 @@
       grain: state.grain / 100,
       vignette: state.vig / 100
     });
+    lastResult = null;
     exporting = true;
     $("expStartBtn").setAttribute("disabled", "disabled");
     $("expStartBtn").textContent = "导出中…";
@@ -1096,10 +1354,11 @@
     $("expFill").style.width = "0%";
     $("expStatus").textContent = "正在导出 0%";
 
-    var bitrate = state.res === "1080" ? 7000000 : 4000000;
+    var bitrate = exportBitrate();
     exportCancelSignal = { cancelled: false };
     PLL.Exporter.keepAwake(true);
 
+    var lastPercent = -1;
     PLL.Exporter.record({
       canvas: c,
       renderer: expRenderer,
@@ -1109,7 +1368,9 @@
       signal: exportCancelSignal,
       onProgress: function (p) {
         if (exportCancelSignal.cancelled) return;
-        $("expFill").style.width = Math.round(p * 100) + "%";
+        if (lastPercent === Math.round(p*100)) return;
+        lastPercent = Math.round(p*100);
+        $("expFill").style.width = lastPercent + "%";
         $("expStatus").textContent = "正在导出 " + Math.round(p * 100) + "%";
       }
     })
@@ -1130,12 +1391,12 @@
           return;
         }
         lastResult = res;
-        $("expStatus").textContent = "正在生成封面…";
-        $("expVideo").src = renderPoster(540) || "";
+        $("exportTitle").textContent = "视频已生成";
+        $("exportSheet").classList.add("done");
+        $("exportSheet").scrollTop = 0;
         $("expMeta").innerHTML =
           "已生成 " + (res.mime.indexOf("mp4") >= 0 ? "MP4" : "WebM") + " · " +
-          (res.size / 1024 / 1024).toFixed(1) + " MB · " + plan.duration.toFixed(1) + "s<br/>" +
-          "点下面的按钮保存到相册或直接发成笔记。";
+          (res.size / 1024 / 1024).toFixed(1) + " MB · " + plan.duration.toFixed(1) + "s";
         $("expResult").removeAttribute("hidden");
         $("expProgress").setAttribute("hidden", "hidden");
         $("expStartBtn").removeAttribute("disabled");
@@ -1149,56 +1410,41 @@
         exportCancelSignal = null;
         engine.resume();
         expRenderer.dispose();
-        $("expStatus").textContent = "导出失败，请重试或降低清晰度";
+        $("expStatus").textContent = "导出失败：" + (err.message || "请重试或降低清晰度");
         $("expStartBtn").removeAttribute("disabled");
         $("expStartBtn").textContent = "重试";
         $("expCancelBtn").setAttribute("disabled", "disabled");
       });
   }
 
-  function buildResultButtons() {}
 
-  function withVideoPath() {
-    if (!lastResult) return Promise.reject(new Error("还没有可保存的视频"));
-    if (lastResult.path) return Promise.resolve(lastResult.path);
-    return PLL.Exporter.blobToDataUrl(lastResult.blob)
-      .then(function (dataUrl) {
-        lastResult.dataUrl = dataUrl;
-        return PLL.Exporter.writeVideoFile(lastResult.blob, dataUrl);
-      })
-      .then(function (path) {
-        lastResult.path = path;
-        return path;
-      });
+  var writingVideo = false;
+  async function deliverVideo(share) {
+    var result = lastResult;
+    if (writingVideo || !result) return;
+    writingVideo = true;
+    $("saveAlbumBtn").disabled = $("shareNoteBtn").disabled = true;
+    var action = "视频写入";
+    try {
+      if (!result.path) {
+        toast("正在写入视频…");
+        result.path = await PLL.Exporter.writeVideoFile(result.blob);
+      }
+      action = share ? "打开发布页" : "保存到相册";
+      if (share) await PLL.Exporter.postNote(result.path, null, "用 ZOOP 做的照片转场");
+      else await PLL.Exporter.saveToAlbum(result.path);
+      toast(share ? "已打开发布页" : "已保存到相册");
+    } catch (err) {
+      var detail = err && (err.errMsg || err.message || err.errCode) || String(err);
+      toast(action + "失败：" + String(detail).slice(0,90));
+    } finally {
+      writingVideo = false;
+      $("saveAlbumBtn").disabled = $("shareNoteBtn").disabled = false;
+    }
   }
 
-  function saveVideo() {
-    toast("正在写入视频…");
-    withVideoPath()
-      .then(function (path) {
-        return PLL.Exporter.saveToAlbum(path);
-      })
-      .then(function () {
-        toast("已保存到相册");
-      })
-      .catch(function (err) {
-        toast("保存失败，请在小红书中打开并允许访问相册");
-      });
-  }
-
-  function shareVideo() {
-    toast("正在准备视频…");
-    withVideoPath()
-      .then(function (path) {
-        return PLL.Exporter.postNote(path, renderPoster(540) || null, "用 ZOOP 做的照片转场");
-      })
-      .then(function () {
-        toast("已打开发布页");
-      })
-      .catch(function (err) {
-        toast("请在小红书内发布笔记");
-      });
-  }
+  function saveVideo() { return deliverVideo(false); }
+  function shareVideo() { return deliverVideo(true); }
 
   /* ---------------- 照片文字（每张照片一条，跟随照片缩放） ---------------- */
   var textInputTimer = 0;
@@ -1293,7 +1539,8 @@
     /* 下一幕刚开始时，这张照片还是原尺寸铺满、尚未缩小 —— 文字按真实大小可见。
        最后一张没有下一幕，就取自己这一幕的最后一帧。 */
     var at;
-    if (sceneIdx < plan.trans.length) {
+    if (plan.template !== "zoom") at = (start + end) / 2;
+    else if (sceneIdx < plan.trans.length) {
       at = plan.trans[sceneIdx] + 0.02;
     } else {
       at = Math.min(end - 0.02, plan.duration - 0.05);
@@ -1455,29 +1702,6 @@
     }
     if (state.activeTab === "text" && state.panelOpen) return;
     togglePlay();
-  }
-
-  /* ---------------- 海报（导出结果预览 / 发布笔记配图） ---------------- */
-  /* 封面必须和视频第一帧一致，所以取第 0 幕的静态构图，
-     不用 renderAtTime(0.32*duration) 这种中间帧（会落在转场里）。 */
-  function renderPoster(width) {
-    if (!plan || !store.items.length) return "";
-    var dim = RES[state.ratio][state.res];
-    var w = width || 540;
-    var h = Math.round(w * dim[1] / dim[0]);
-    var c = document.createElement("canvas");
-    c.width = w;
-    c.height = h;
-    var r = new PLL.Renderer();
-    r.bind(c, w, h);
-    r.setContent(plan, store.items, PLL.STYLES[state.style], {
-      grain: state.grain / 100,
-      vignette: state.vig / 100
-    });
-    r.renderPosterFrame();
-    var out = PLL.Exporter.toDataUrl(c, 0.88);
-    r.dispose();
-    return out || "";
   }
 
   /* ---------------- 杂项 ---------------- */

@@ -22,6 +22,10 @@
   }
 
   function canRecord() {
+    return PLL.canEncodeOffline() || canRecordLive();
+  }
+
+  function canRecordLive() {
     return (
       typeof window.MediaRecorder === "function" &&
       typeof HTMLCanvasElement !== "undefined" &&
@@ -29,16 +33,96 @@
     );
   }
 
-  /* 录制：实时渲染一遍，音画同源 */
-  function record(opts) {
+  // 与 Renderer.renderAtTime 的时间量化保持一致。连续动画和片头片尾按原帧率处理。
+  function sampleKey(p, time) {
+    if (p.template !== "zoom" ||
+        (p.intro !== "none" && time < 0.4) ||
+        (p.outro !== "hold" && time >= p.duration - 0.55)) return null;
+    var t = p.reverse ? Math.max(0, p.duration - time) : time;
+    var rate = p.motionFps || p.fps;
+    if (p.motionMode === "smooth" && p.holdFrames > 1)
+      return Math.floor(t * rate / p.holdFrames + 1e-6);
+    if (p.motionMode === "flow" && rate < p.fps) return PLL.flowSample(p, time);
+    if (p.motionMode === "shake" && rate < p.fps)
+      return Math.floor(t * rate + 1e-6);
+    return null;
+  }
+
+  // 在原时间轴上合并相同画面。保留关键帧和最后两帧，使封装器能推导片尾时长。
+  PLL.nextVideoFrame = function (plan, i, count) {
+    var fps = plan.fps;
+    var key = sampleKey(plan, i / fps);
+    var next = i + 1;
+    if (key === null) return next;
+    while (next < count - 2 && next % (fps * 2) !== 0 &&
+           sampleKey(plan, next / fps) === key) next++;
+    return next;
+  };
+
+  function sampledRenderer(opts) {
+    var previous = null;
+    return function (time) {
+      var key = sampleKey(opts.plan, time);
+      if (key !== null && key === previous) return;
+      opts.renderer.renderAtTime(time);
+      previous = key;
+    };
+  }
+
+  // 仅在设备本地解码，检查配乐长度及是否存在非静音样本。
+  PLL.checkSound = async function (ctx, bytes, duration) {
+    var decoded = await new Promise(function (resolve, reject) {
+      ctx.decodeAudioData(bytes, resolve, function () { reject(new Error("无法解码成片音轨")); });
+    });
+    if (decoded.duration + 0.25 < duration)
+      throw new Error("音轨仅 " + decoded.duration.toFixed(2) + " 秒，预期 " + duration.toFixed(2) + " 秒");
+    for (var ch=0; ch<decoded.numberOfChannels; ch++) {
+      var data = decoded.getChannelData(ch);
+      for (var i=0; i<data.length; i+=4) {
+        if (Math.abs(data[i]) > 0.0001) return;
+      }
+    }
+    throw new Error("音轨无声，请重新选择配乐");
+  };
+
+  async function record(opts) {
+    if (!opts.audio || !opts.audio.buffer || !opts.audio.buffer.length)
+      throw new Error("配乐尚未加载完成");
+    if (PLL.canEncodeOffline()) {
+      try {
+        var result = await PLL.encodeOffline(opts);
+        if (result) return result;
+      } catch (err) {
+        if (!canRecordLive() && !opts.signal.cancelled) throw err;
+        if (!opts.signal.cancelled) console.warn("切换至实时录制", err);
+      }
+      if (opts.signal.cancelled) return {cancelled:true};
+    }
+    var ctx = opts.audio.ctx;
+    if (ctx.state !== "running") await ctx.resume();
+    if (ctx.state !== "running") throw new Error("音频未启动，请先播放配乐再导出");
+    if (opts.signal.cancelled) return {cancelled:true};
+    var live = await recordLive(opts);
+    if (live.cancelled) return live;
+    var bytes = await new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () { resolve(reader.result); };
+      reader.onerror = function () { reject(new Error("读取音轨失败")); };
+      reader.readAsArrayBuffer(live.blob);
+    });
+    await PLL.checkSound(ctx, bytes, live.duration);
+    return opts.signal.cancelled ? {cancelled:true} : live;
+  }
+
+  function recordLive(opts) {
     return new Promise(function (resolve, reject) {
-      if (!canRecord()) {
+      if (!canRecordLive()) {
         reject(new Error("当前容器不支持 MediaRecorder 或 canvas.captureStream，无法编码视频"));
         return;
       }
       var mime = supportedMime();
       var canvas = opts.canvas;
-      var renderer = opts.renderer;
+      var draw = sampledRenderer(opts);
       var audio = opts.audio;
       var plan = opts.plan;
       var duration = plan.duration;
@@ -84,22 +168,24 @@
       function end() {
         if (settled || ending) return;
         ending = true;
-        try { renderer.renderAtTime(duration); } catch (e) { return finish(e); }
+        try { draw(duration); } catch (e) { return finish(e); }
         tail = setTimeout(function () {
           if (settled) return;
           watchdog = setTimeout(function () { finish(new Error("录制结束超时")); }, 5000);
           try { rec.stop(); } catch (e) { finish(e); }
         }, 120);
       }
+      var lastFrame = 0;
       function loop() {
         if (settled || ending) return;
         if (signal.cancelled) return finish();
         try {
-          var t = (performance.now() - startTime) / 1000;
-          var at = trackEngine && trackEngine.currentTime();
-          if (at > 0.02 && Math.abs(at - t) < 0.35) t = at;
+          // 实时录制跟随音轨时钟，音频延迟启动时不能按墙钟提前结束。
+          var t = trackEngine ? trackEngine.currentTime() : (performance.now() - startTime) / 1000;
           if (t >= duration) return end();
-          renderer.renderAtTime(t);
+          var sample = Math.floor(t * fps);
+          if (sample !== lastFrame) draw(t);
+          lastFrame = sample;
           if (opts.onProgress) opts.onProgress(t / duration);
           frame = requestAnimationFrame(loop);
         } catch (e) { finish(e); }
@@ -128,16 +214,20 @@
 
         /* 预热：先把第一帧画到画布并等一次真实合成帧提交，
            否则 MediaRecorder 启动瞬间采到的是空白画布，成片首帧会是黑屏。 */
-        renderer.renderAtTime(0);
+        draw(0);
         new Promise(function (res) {
           requestAnimationFrame(function () { requestAnimationFrame(res); });
         }).then(function () {
           if (settled) return;
           try { canvas.getContext("2d").getImageData(0, 0, 1, 1); } catch (e) {}
-          rec.start(400);
+          rec.start();
           startTime = performance.now();
           if (trackEngine) trackEngine.play(0, duration);
-          deadline = setTimeout(end, (duration + 2.5) * 1000);
+          deadline = setTimeout(function () {
+            if (trackEngine && trackEngine.currentTime() < duration - 0.05)
+              return finish(new Error("音频播放中断，请保持小红书在前台"));
+            end();
+          }, (duration + 2.5) * 1000);
           frame = requestAnimationFrame(loop);
         }).catch(function (e) { finish(e); });
       } catch (e) { finish(e); }
@@ -182,70 +272,56 @@
   }
 
   /* 把 base64 视频落成容器可引用的文件；mp4 走 writeTempFile，其它按分片写本地工作区 */
-  function writeVideoFile(blob, dataUrl) {
+  async function writeVideoFile(blob) {
     var mt = miniTool();
-    if (!mt) return Promise.reject(new Error("未检测到小红书容器能力 window.xhs.miniTool"));
-    var type = blob.type || "";
-    var isMp4 = type.indexOf("mp4") >= 0;
-
-    var tryTemp = function () {
-      if (typeof mt.writeTempFile !== "function") return Promise.reject(new Error("no-writeTempFile"));
-      return mt.writeTempFile({ data: dataUrl }).then(function (res) {
-        if (res && res.filePath) return res.filePath;
-        throw new Error("writeTempFile 未返回路径");
-      });
-    };
-
-    var fallbackWrite = function () {
-      if (typeof mt.writeFile !== "function" || typeof mt.getLaunchOptions !== "function") {
-        return Promise.reject(new Error("容器不支持大文件写入"));
+    if (!mt) throw new Error("请在小红书客户端打开");
+    var fs = mt.getFileStorageInfo && mt.getLaunchOptions && mt.writeFile && mt.appendFile;
+    var info, root;
+    if (fs) {
+      try {
+        info = await mt.getFileStorageInfo();
+        var opt = await mt.getLaunchOptions();
+        root = opt.miniToolEnv.userDataPath;
+      } catch (err) {
+        if (!mt.writeTempFile) throw err;
       }
-      var ext = isMp4 ? "mp4" : "webm";
-      return mt
-        .getLaunchOptions()
-        .then(function (opt) {
-          var root = opt && opt.miniToolEnv && opt.miniToolEnv.userDataPath;
-          if (!root) throw new Error("拿不到 userDataPath");
-          var dir = root + "/exports";
-          var mk = typeof mt.mkdir === "function" ? mt.mkdir({ dirPath: dir, recursive: true }).catch(function () {}) : Promise.resolve();
-          return mk.then(function () {
-            var path = dir + "/loop-" + Date.now() + "." + ext;
-            return chunkWrite(mt, path, dataUrl);
-          });
-        });
-    };
-
-    if (isMp4) {
-      return tryTemp().catch(function () {
-        return fallbackWrite();
-      });
     }
-    return fallbackWrite().catch(function () {
-      return tryTemp();
-    });
-  }
-
-  function chunkWrite(mt, path, dataUrl) {
-    var comma = dataUrl.indexOf(",");
-    var raw = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
-    return mt
-      .getFileStorageInfo()
-      .catch(function () {
-        return { writeChunkMaxBytes: 512 * 1024 };
-      })
-      .then(function (info) {
-        var max = (info && info.writeChunkMaxBytes) || 512 * 1024;
-        var chars = Math.max(4, Math.floor((max / 3) * 4) - 4);
-        var idx = 0;
-        function step() {
-          if (idx >= raw.length) return Promise.resolve(path);
-          var piece = raw.slice(idx, idx + chars);
-          var write = idx === 0 ? mt.writeFile({ filePath: path, data: piece, encoding: "base64" }) : mt.appendFile({ filePath: path, data: piece, encoding: "base64" });
-          idx += chars;
-          return write.then(step);
-        }
-        return step();
-      });
+    var max = info && Math.floor(info.writeChunkMaxBytes);
+    var chunked = root && max > 0;
+    if (mt.writeTempFile && (!chunked || blob.size <= max)) {
+      try {
+        var result = await mt.writeTempFile({data:await blobToDataUrl(blob)});
+        if (result && result.filePath) return result.filePath;
+        throw new Error("临时文件未返回路径");
+      } catch (err) { if (!chunked) throw err; }
+    }
+    if (!chunked) throw new Error("当前客户端不支持分片写入，请更新小红书");
+    // 使用固定的本地工作文件，重复导出不会累积占满持久目录。
+    var path = root + "/zoop-export." + (blob.type.indexOf("mp4") >= 0 ? "mp4" : "webm");
+    var previous = 0;
+    if (mt.statFile) {
+      try { previous = (await mt.statFile({filePath:path})).size || 0; } catch (_) {}
+    }
+    if (info.limitBytes > 0 && blob.size > info.limitBytes-info.usedBytes+previous)
+      throw new Error("小工具存储空间不足，请改用 720P 或缩短时长");
+    try {
+      // 逐片独立编码，避免整段 Base64 常驻和跨片截断。
+      for (var offset=0; offset<blob.size; offset+=max) {
+        var piece = blob.slice(offset, offset+max);
+        var url = await blobToDataUrl(piece);
+        var res = await mt[offset ? "appendFile" : "writeFile"]({
+          filePath:path, data:url.slice(url.indexOf(",")+1), encoding:"base64"
+        });
+        if (res && typeof res.writtenBytes === "number" && res.writtenBytes !== piece.size)
+          throw new Error("视频分片写入不完整");
+      }
+      if (mt.statFile && (await mt.statFile({filePath:path})).size !== blob.size)
+        throw new Error("视频文件大小校验失败");
+      return path;
+    } catch (err) {
+      if (mt.unlink) { try { await mt.unlink({filePath:path}); } catch (_) {} }
+      throw err;
+    }
   }
 
   function saveToAlbum(videoPath) {

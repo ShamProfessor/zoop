@@ -72,12 +72,27 @@
 
   /* ---------- 素材缓存 ---------- */
   Renderer.prototype.getPhoto = function (index) {
+    // 快闪重复照片使用相同裁切，避免每轮重新合成文字与滤镜。
+    if (this.plan.template === "carousel" || this.plan.template === "bounce") index %= this.photos.length;
     var cached = this.photoCache[index];
     if (cached) return cached;
     var scene = this.plan.scenes[index];
     var photo = this.photos[scene.photoIndex % this.photos.length];
+    // 快闪运镜会放大照片。原图有余量时保留更多像素，避免先缩小再放大。
+    var extra = 1;
+    if (photo && photo.img && (this.plan.template === "carousel" || this.plan.template === "bounce")) {
+      var img = photo.img;
+      extra = Math.max(1, Math.min(1.25, img.naturalWidth / this.W, img.naturalHeight / this.H,
+        Math.sqrt(2600000 / (this.W * this.H))));
+    }
     var c = this.newCanvas();
+    if (extra > 1) {
+      c.width = Math.ceil(this.W * extra);
+      c.height = Math.ceil(this.H * extra);
+    }
     var ctx = c.getContext("2d");
+    if (extra > 1) ctx.scale(c.width / this.W, c.height / this.H);
+    if (this.plan.template !== "zoom") ctx.imageSmoothingQuality = "high";
     ctx.fillStyle = this.style.bg || "#111";
     ctx.fillRect(0, 0, this.W, this.H);
     if (photo && photo.img) {
@@ -102,7 +117,7 @@
     this.paintPhotoText(ctx, photo);
     this.photoCache[index] = c;
     this.photoOrder.push(index);
-    if (this.photoOrder.length > 3) {
+    if (this.photoOrder.length > (this.plan.template === "carousel" ? 4 : 3)) {
       var drop = this.photoOrder.shift();
       if (drop !== index) delete this.photoCache[drop];
     }
@@ -183,6 +198,46 @@
     this.renderAtTime((frame || 0) / (this.plan ? this.plan.fps : 30));
   };
 
+  // 横版样片四段实测中心位移，归一到 720×540，方向按所选落点镜像。
+  var handheldPaths = [
+    { x: [0, 0, 0, 1, 3, 5, 2, -4, 0, 16, 9, 13, 6, 30, 51, 73, 91, 108, 122, 135, 146, 155, 163, 170, 175, 181, 185],
+      y: [0, 4, 8, 15, 20, 29, 31, 38, 43, 55, 66, 76, 90, 92, 86, 114, 116, 120, 128, 131, 139, 136, 144, 146, 148, 149, 151] },
+    { x: [0, -2, -2, 1, 4, 3, 8, 22, 18, 43, 35, 50, 63, 78, 99, 99, 109, 125, 146, 151, 162, 171, 179, 185, 191, 195, 199],
+      y: [0, -1, -2, -1, 1, 0, -1, 6, 5, 11, 8, 14, 14, 26, 34, 50, 64, 77, 88, 98, 107, 115, 121, 125, 130, 135, 138] },
+    { x: [0, -4, -4, -3, -4, -5, -5, -1, -7, 3, 6, 0, 0, -9, 13, 36, 57, 76, 93, 108, 121, 132, 142, 150, 157, 162, 167],
+      y: [0, 4, 4, 5, 6, 7, 9, 7, 11, 10, 28, 20, 36, 32, 53, 52, 53, 72, 72, 84, 93, 101, 108, 113, 119, 123, 127] },
+    { x: [0, -3, 7, 16, 25, 39, 51, 58, 75, 84, 107, 107, 111, 123, 142, 155, 160, 155, 171, 158, 169, 176, 176, 181, 183, 184, 186],
+      y: [0, 10, 33, 48, 63, 76, 82, 99, 106, 118, 130, 134, 136, 136, 131, 150, 143, 146, 151, 138, 147, 145, 142, 143, 141, 142, 140] }
+  ];
+
+  function axisTravel(values, progress, target, q, strength, staccato) {
+    var last = values.length - 1;
+    var pos = progress * last;
+    var lo = Math.floor(pos);
+    function position(i) {
+      var value = values[i];
+      // 分离缓慢转向与短促回摆，让强度控制同时适配居中和边角构图。
+      var base = i === 0 || i === last ? value :
+        (values[Math.max(0,i-2)] + 2*values[i-1] + 3*value +
+          2*values[i+1] + values[Math.min(last,i+2)]) / 9;
+      var travel = base / values[last];
+      var across = (target < 0 ? -1 : 1) * (value - base);
+      var distance = Math.abs(target) < 1 ? values[last] * 0.23 : target;
+      return (travel - q) * distance * Math.min(1, strength) +
+        across * strength * (0.28 + staccato);
+    }
+    return U.lerp(position(lo), position(Math.min(last,lo+1)), pos - lo);
+  }
+
+  function handheldOffset(w, h, progress, plan, scene, q) {
+    var path = handheldPaths[(scene.index - 1) % handheldPaths.length];
+    var strength = plan.shakeStrength / 0.4;
+    return {
+      x: w / 720 * axisTravel(path.x, progress, (scene.anchor.x / 100 - 0.5) * 720, q, strength, plan.staccato),
+      y: h / 540 * axisTravel(path.y, progress, (scene.anchor.y / 100 - 0.5) * 540, q, strength, plan.staccato)
+    };
+  }
+
   Renderer.prototype.renderAtTime = function (t) {
     var plan = this.plan;
     if (!plan || !this.ctx) return;
@@ -196,11 +251,26 @@
     ctx.fillStyle = (this.style && this.style.bg) || "#111111";
     ctx.fillRect(0, 0, W, H);
 
+    if (plan.template === "carousel" || plan.template === "bounce") {
+      ctx.save();
+      PLL.drawLayout(this, t);
+      ctx.restore();
+      return;
+    }
+    var playbackTime = t;
+    if (plan.reverse) t = Math.max(0, plan.duration - t);
     /* 镜头运动按 motionFps 量化采样：预览与导出共用同一套采样，避免导出后又变丝滑 */
     var mfps = plan.motionFps || 30;
     var tq = mfps >= 30 ? t : Math.floor(t * mfps + 1e-6) / mfps;
 
-    var flow = plan.motionMode === "flow";
+    if (plan.motionMode === "flow") tq = PLL.flowSample(plan, playbackTime) / mfps;
+    var smooth = plan.motionMode === "smooth";
+    var shake = plan.motionMode === "shake";
+    var wild = plan.motionMode === "wild";
+    if (smooth && plan.holdFrames > 1) {
+      tq = Math.floor(t * mfps / plan.holdFrames + 1e-6) * plan.holdFrames / mfps;
+    }
+    var flow = smooth || plan.motionMode === "flow" || plan.motionMode === "shake";
     var loc = PLL.locate(plan, tq);
     var i = loc.index;
     var q = loc.q === undefined ? 1 : loc.q;
@@ -216,8 +286,29 @@
     // 入场镜头按本幕时间连续拉远，首张和硬切也有独立运镜。
     var start = i ? plan.trans[i - 1] : 0;
     var end = i < plan.trans.length ? plan.trans[i] : plan.duration;
-    var span = Math.max(0.001, Math.min(end - start, plan.transDur));
+    // 每幕独立使用自己的时间，最后一幕的余量不再缩短前面的运镜。
+    var span = Math.max(0.001, smooth || shake || plan.motionMode === "flow" ? end - start : Math.min(end - start, plan.transDur));
     var progress = U.clamp(((flow ? tq : t) - start) / span, 0, 1);
+    if (shake && sc && sc.steps) {
+      // 缩放与手持轨迹按同一时钟逐格采样，不在两次采样之间补平滑帧。
+      var held = plan.holdFrames || 1;
+      if (progress < 1) progress = Math.floor((tq - start) * mfps / held + 1e-6) * held / (span * mfps);
+      var pos = progress * (sc.steps.length - 1);
+      var step = Math.floor(pos);
+      q = U.lerp(sc.steps[step], sc.steps[Math.min(step + 1, sc.steps.length - 1)], pos - step);
+      rest = progress >= 1;
+    }
+    if (wild && sc && i === 1) {
+      q = 0.045 + 0.955 * q;
+    }
+    if (smooth && sc) {
+      // 共享缩放中心，起手即有下一张画面，末端减速。
+      // 保留末端速度，避免落点附近看似停住再启动。
+      var ease = plan.ease === undefined ? 0.45 : plan.ease;
+      q = progress + ease * 0.8 * progress * (1 - progress);
+      if (i === 1) q = 0.025 + 0.975 * q;
+      rest = q >= 1;
+    }
     var zoom = 1 + (i ? 0.28 : 0.11) * (1 - smoothStep(progress));
 
     ctx.save();
@@ -235,13 +326,22 @@
       var ny = 0;
       var bs = zoom;
       var amt = 0;
-      if (flow && path === "card") {
+      if ((flow || wild) && path === "card") {
         // 前景和背景共用同一缩放中心，镜头从小图所在的局部逐格拉回全景。
         var focusX = (ax - W / 2) / (1 - sc.nestScale);
         var focusY = (ay - H / 2) / (1 - sc.nestScale);
         bs = 1 + (1 - q) * (1 / sc.nestScale - 1);
         nx = -focusX * (bs - 1);
         ny = -focusY * (bs - 1);
+        if (plan.motionMode === "shake") {
+          var offset = handheldOffset(W, H, progress, plan, sc, q);
+          // 在背景可覆盖的范围内限制整台相机，前后景始终共享相同位移。
+          var room = (bs - 1) / 2;
+          var moveX = offset.x;
+          var moveY = offset.y;
+          ctx.translate(U.clamp(moveX, -room * W - nx, room * W - nx),
+            U.clamp(moveY, -room * H - ny, room * H - ny));
+        }
       } else if (path === "slideH" || path === "slideV") {
         /* 方向感交给卡片甩出，新照片只做很小的反向推镜，保证整帧始终有画面 */
         amt = (sc.slideAmt || 0.6) * (1 - q);
@@ -270,7 +370,7 @@
         var prot = U.lerp(0, sc.rot, q);
         drawCard(ctx, prev, pcx, pcy, W * ps, H * ps, prot);
         // 让旧小图跟随上一张，等新背景充分露出后再交接，避免提前消失。
-        var fade = plan.motionMode === "wild"
+        var fade = shake ? (progress - 0.88) / 0.12 : plan.motionMode === "wild"
           ? (loc.p - 0.66) / 0.34
           : (q - 0.52) / 0.38;
         if (i > 1 && fade < 1) {
@@ -282,14 +382,13 @@
       }
     }
     ctx.restore();
-
     if (this.vigAmount > 0.01) {
       ctx.globalAlpha = this.vigAmount;
       ctx.drawImage(this.getVignette(), 0, 0, W, H);
       ctx.globalAlpha = 1;
     }
 
-    this.applyIntroOutro(t, plan);
+    this.applyIntroOutro(playbackTime, plan);
   };
 
   /* 封面帧：渲染第 0 幕的稳定构图，但跳过 intro/outro 动画。
